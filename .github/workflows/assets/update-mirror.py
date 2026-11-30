@@ -364,6 +364,11 @@ class Crawler:
         """
         p    = urlparse(url)
         path = p.path
+        # A directory URL is an index page and always mutable.  Without this,
+        # /docs/papers/2026/ matches the year pattern with name "2026", so the
+        # year index is skipped once saved and new mailings are never found.
+        if path.endswith("/"):
+            return False
         name = Path(unquote(path)).name
         if not name:
             return False
@@ -439,7 +444,8 @@ class Crawler:
 
     # ── per-URL processing ───────────────────────────────────────────────────
 
-    def _process(self, url: str, follow: bool) -> None:
+    def _process(self, url: str, follow: bool) -> bool:
+        """Fetch one URL.  Return False if it was skipped without a request."""
         skip, reason = self._skip_download(url)
         if skip:
             if reason == "paper":
@@ -447,7 +453,7 @@ class Crawler:
             elif reason == "ext":
                 self._inc("rejected_ext")
             logging.debug("SKIP [%s]  %s", reason, url)
-            return
+            return False
 
         lp = self._local(url)
         final_url = url  # updated below if the server issues a redirect
@@ -475,17 +481,17 @@ class Crawler:
 
                 if code == 304:
                     logging.debug("304   %s", url)
-                    return
+                    return True
 
                 if code in (401, 403, 404):
                     self._inc("errors_4xx")
                     logging.debug("%d    %s", code, url)
-                    return
+                    return True
 
                 if code != 200:
                     self._inc("errors_5xx")
                     logging.warning("%d    %s", code, url)
-                    return
+                    return True
 
                 ct      = resp.headers.get("Content-Type", "")
                 is_html = "text/html" in ct or lp.suffix.lower() in (".html", ".htm")
@@ -495,7 +501,7 @@ class Crawler:
                 except OSError as exc:
                     self._inc("errors_write")
                     logging.error("MKDIR FAIL %s -> %s: %s", url, lp.parent, exc)
-                    return
+                    return True
 
                 try:
                     if is_html and follow:
@@ -520,12 +526,12 @@ class Crawler:
                 except OSError as exc:
                     self._inc("errors_write")
                     logging.error("WRITE FAIL %s -> %s: %s", url, lp, exc)
-                    return
+                    return True
 
         except requests.RequestException as exc:
             self._inc("errors_net")
             logging.warning("NET ERR  %s - %s", url, exc)
-            return
+            return True
 
         logging.info("200   %s", url)
 
@@ -546,7 +552,7 @@ class Crawler:
                 parser.feed(body.decode("utf-8", errors="replace"))
             except Exception as exc:
                 logging.warning("HTML PARSE ERR %s: %s", url, exc)
-                return
+                return True
 
             for link in parser.urls:
                 lp2 = urlparse(link)
@@ -568,6 +574,8 @@ class Crawler:
                 # so queue.join() in the main thread cannot return prematurely.
                 self._enqueue(link, in_base)
 
+        return True
+
     # ── worker thread ────────────────────────────────────────────────────────
 
     def _worker(self, wid: int) -> None:
@@ -586,8 +594,9 @@ class Crawler:
                     # Sentinel: clean shutdown requested.
                     break
                 url, follow = item
+                requested = True
                 try:
-                    self._process(url, follow)
+                    requested = self._process(url, follow)
                 except Exception as exc:
                     logging.warning("[w%d] unhandled: %s - %s", wid, url, exc)
             finally:
@@ -595,6 +604,10 @@ class Crawler:
                 # queue.join() never hangs regardless of how this loop exits.
                 self._queue.task_done()
 
+            # The polite wait spaces out requests.  A skipped paper made no
+            # request, so waiting after it would only slow the crawl.
+            if not requested:
+                continue
             sleep = self.wait * (random.uniform(1.0, 2.0) if self.random_wait else 1.0)
             time.sleep(sleep)
 

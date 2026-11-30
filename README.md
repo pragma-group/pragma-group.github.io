@@ -22,13 +22,15 @@ Production may also be served under the same nginx host as
 
 ## How it is maintained
 
-**Deploy:** [.github/workflows/deploy-rsync.yml](.github/workflows/deploy-rsync.yml) rsyncs the site to production when `main` changes (see **Deployment** above).
+**Deploy:** [.github/workflows/publish-pages.yml](.github/workflows/publish-pages.yml) publishes the site to GitHub Pages, and [.github/workflows/deploy-rsync.yml](.github/workflows/deploy-rsync.yml) rsyncs it to production (see **Deployment** below).
 
 A [GitHub Actions workflow](.github/workflows/update-mirror.yml) triggered by
 manual dispatch runs an incremental crawl of `www.open-std.org`, skips
 already-published immutable papers, and pushes only the changed files.
 Immutable papers (those under a dated `YYYY/` subdirectory or matching the
 `p####r#` / `n####` naming pattern) are never re-fetched once downloaded.
+Index pages, including each year's mailing index under `docs/papers/YYYY/`,
+are re-fetched on every run, which is how new papers are found.
 
 The crawler and link-rewriter scripts live in
 [`.github/workflows/assets/`](.github/workflows/assets/).
@@ -74,7 +76,11 @@ Automation uses the GitHub Actions **`production`** [Environment](https://docs.g
 
 The workflow runs **`rsync -avz --checksum`** to `${DEPLOY_PATH}/` for the public site only: **`icons/`**, **`jtc1/`**, **`pics/`** (each with **`--delete`** on that subtree), and **`index.html`**. **`--checksum`** means unchanged content is skipped even if modification times differ; other repository paths (for example **`pragma/`**, **`.github/`**) are not deployed.
 
-**After switching off GitHub Pages:** In this repository, open **Settings → Pages** and set the source to **None** (or disable Pages) so the old Pages deployment is not used.
+### GitHub Pages
+
+Workflow: [.github/workflows/publish-pages.yml](.github/workflows/publish-pages.yml) publishes the repository root to [pragma-group.github.io](https://pragma-group.github.io/) (**Settings → Pages → Source: GitHub Actions**, environment **`github-pages`**, branch **`main`**).
+
+**Triggers:** push to `main` (CSV ignored), `workflow_run` after a successful **Inject PRAGMA Column** or **Update WG21 Mirror** run, and `workflow_dispatch`. Both of those workflows commit with `GITHUB_TOKEN`, and a push made with that token does not start other workflows, so `workflow_run` is what publishes their commits. Deploy (rsync) does not listen for **Update WG21 Mirror**; run it by hand after a mirror update to refresh production.
 
 ### Server setup
 

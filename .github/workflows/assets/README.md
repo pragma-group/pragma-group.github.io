@@ -193,6 +193,14 @@ immutable paper if:
 2. **Or** its filename stem matches the WG21 naming pattern:
    `p####r#`, `d####r#`, `n####` (with optional letter suffixes)
 
+A directory URL (one ending in `/`, such as `/docs/papers/2026/`) is never
+treated as a paper. Year index pages list each new mailing, so they are
+re-fetched on every run; skipping them would hide every paper published after
+the first crawl.
+
+A skipped paper makes no HTTP request, so the crawler does not apply the
+polite `--wait` delay after it. The delay applies only between real requests.
+
 On incremental runs, immutable papers that already exist locally are skipped
 entirely — no HTTP request is made. This is the single biggest bandwidth
 optimisation: in the first full crawl, 2,617 papers were already skipped on
