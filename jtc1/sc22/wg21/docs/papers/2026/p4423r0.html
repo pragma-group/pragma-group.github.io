@@ -1,0 +1,473 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
+        "http://www.w3.org/TR/html4/loose.dtd">
+<html>
+<head>
+	<title>Strict contracts: conveyor functions and conveyor predicates</title>
+
+	<style>
+	p {text-align:justify}
+	li {text-align:justify}
+	blockquote.note
+	{
+		background-color:#E0E0E0;
+		padding-left: 15px;
+		padding-right: 15px;
+		padding-top: 1px;
+		padding-bottom: 1px;
+	}
+	ins {color:#00A000}
+	del {color:#A00000}
+	table {border-collapse: collapse}
+	td, th {border: 1px solid #A0A0A0; padding: 4px 8px; vertical-align: top}
+	</style>
+</head>
+<body>
+<address align=right>
+Document number: P4423R0<br/>
+Audience: EWG<br/>
+<br/>
+<br/>
+<a href="mailto:ville.voutilainen@gmail.com">Ville Voutilainen</a><br/>
+2026-10-23<br/>
+</address>
+<hr/>
+<h1 align=center>Strict contracts: conveyor functions and conveyor predicates</h1>
+
+<h2>Abstract</h2>
+
+<p>This paper presents the design and an implementation of strict
+  contracts: contract predicates that are guaranteed by the compiler to be
+  free of side effects and of undefined behavior. It builds on the conveyor
+  functions of <a href="https://wg21.link/p2680">P2680</a> and <a href="https://wg21.link/p3285">P3285</a>, and expresses strictness through the
+  control objects of <a href="https://wg21.link/p4324">P4324</a>, of which this paper is a companion. It
+  describes two escape hatches, shows how the standard library's hardened
+  preconditions become strict contracts, and describes the static
+  analysis the compiler performs on top of strict contracts, cross-analyzed
+  against the requirements set out in <a href="https://wg21.link/p3362">P3362</a>.</p>
+
+<p>Strict contracts are not a toy subset; they are expressive enough for
+  everyday code, and can implement the standard library's hardened
+  preconditions. In the implementation, 478 of the 509 hardened checks of
+  libstdc++ become strict assertions without being rewritten. 60 of those
+  can instead be declared as preconditions on the functions they guard,
+  such as <code>pre&lt;conveyor_assert_v&gt;(n &lt; size())</code> on
+  <code>vector::operator[]</code>, so that calling code is checked against
+  them: a call guarded by <code>if (i &lt; v.size())</code> is proven to
+  satisfy that precondition.</p>
+
+<h2>Motivation</h2>
+
+<p>Contract predicates are code. Like any code, they can contain bugs,
+  have side effects, and have undefined behavior. A contract whose
+  predicate can modify state, or invoke undefined behavior, can change the
+  behavior of the program it is supposed to check, and gives neither a
+  reader nor a tool a reliable statement about the program.</p>
+
+<p>A strict contract removes that problem: its predicate is checked by
+  the compiler to have no side effects and no undefined behavior. That
+  makes the predicate a reliable fact, both when it is evaluated at run
+  time and when it is reasoned about at compile time. As P3362 argues, it
+  is also what makes static analysis based on contracts practical.</p>
+
+<h2>Background</h2>
+
+<ul>
+  <li><b><a href="https://wg21.link/p2680">P2680</a></b> ("Contracts for C++: Prioritizing Safety") proposes
+    that contract predicates be side-effect-free and free of undefined
+    behavior by default, and introduces <i>conveyor functions</i>:
+    functions whose bodies are restricted so that calling them can
+    neither have side effects visible outside the predicate's evaluation
+    nor invoke undefined behavior. A predicate may only call conveyor
+    functions.</li>
+  <li><b><a href="https://wg21.link/p3285">P3285</a></b> ("Contracts: Protecting The Protector") refines that
+    design into non-relaxed (strict) and <code>relaxed</code> contracts,
+    specifies the restrictions on conveyor functions in detail, and
+    introduces <code>std::object_address</code> to identify pointers that
+    are irrefutably addresses of objects.</li>
+  <li><b><a href="https://wg21.link/p3362">P3362</a></b> ("Static analysis and 'safety' of Contracts, <a href="https://wg21.link/p2900">P2900</a> vs.
+    <a href="https://wg21.link/p2680">P2680</a>/<a href="https://wg21.link/p3285">P3285</a>") argues that only strict contracts let a static analyzer
+    prove properties of calls from declarations alone, and that strict
+    contracts should not be deferred.</li>
+  <li><b><a href="https://wg21.link/p4324">P4324</a></b> introduces control objects: every contract assertion
+    names a control object, whose type answers compile-time queries about
+    the assertion and whose function call operator handles its
+    evaluation.</li>
+</ul>
+
+<h2>The design</h2>
+
+<h3>Strict predicates are selected by the control object</h3>
+
+<p>Whether a contract is strict is a property of its control object: a
+  control object type whose <code>is_conveyor()</code> query returns
+  <code>true</code> makes the predicate of every contract that names it
+  strict. The standard control objects for this are
+  <code>std::contracts::conveyor_assert_v</code> and its variants:</p>
+<blockquote><pre><code>int divide(int a, int b) conveyor pre&lt;std::contracts::conveyor_assert_v&gt;(b != 0);
+</code></pre></blockquote>
+<p>Strict and relaxed contracts therefore coexist, chosen per contract,
+  without new syntax for the distinction. This is why this paper depends
+  on P4324: the way a strict contract is expressed is a choice of control
+  object.</p>
+
+<h3>Conveyor functions</h3>
+
+<p>A function declared with the trailing function-specifier
+  <code>conveyor</code> is a conveyor function. The specifier is part of
+  the declaration only; it doesn't change the function's type. A strict
+  predicate may only call conveyor functions, and the body of a conveyor
+  function is checked to have no side effects and no undefined behavior.
+  In summary, a conveyor function or strict predicate:</p>
+<ul>
+  <li>may only call conveyor functions (and built-in operations), and not
+    through a pointer to function or pointer to member function;</li>
+  <li>may not use <code>new</code>, <code>delete</code>,
+    <code>throw</code>, <code>co_await</code>,
+    <code>reinterpret_cast</code>, a base-to-derived
+    <code>static_cast</code>, or a narrowing conversion;</li>
+  <li>may not use non-const variables with static or thread storage
+    duration, and must explicitly initialize its local variables;</li>
+  <li>in the case of a strict predicate, may not modify anything at all:
+    no assignment, increment or decrement of any object;</li>
+  <li>may only divide by, index with, dereference, and compute arithmetic
+    results that are <i>provably</i> safe: a divisor must be provably
+    nonzero, an index provably in bounds, a dereferenced pointer provably
+    the address of an object, and an arithmetic result provably free of
+    overflow.</li>
+</ul>
+<p>Where P3285 specifies most of these as syntactic first approximations,
+  the last group is checked by flow analysis over the function body, so a
+  guarded division such as <code>if (y != 0) return x / y;</code> is
+  accepted. As in P3285, whose <code>inc(int&amp;)</code> is a conveyor
+  function, a conveyor function may modify its own locals and objects it
+  is given access to through its parameters; that can't affect the
+  evaluation of a predicate, which can't modify anything.</p>
+<p>Three further rules make conveyor functions composable:</p>
+<ul>
+  <li><b>Implicit soundness preconditions.</b> Each reference parameter
+    and <code>this</code> of a conveyor function gets an implicit
+    precondition <code>std::is_object_address(&amp;param)</code> (or
+    <code>std::is_object_address(this)</code>). The body may rely on it, and every caller must
+    prove it. A conveyor body is checked to be free of undefined
+    behavior, and using a reference parameter or <code>this</code> is only
+    free of it if it refers to an object, so that is an assumption the body
+    is checked under, and callers discharge. Only conveyor functions get these implicit preconditions; an ordinary
+    function's reference parameters get none. A caller meets one as it would
+    any precondition: trivially when it passes an object it owns, and, when
+    it passes along a reference it received, by being conveyor itself, by
+    stating the requirement as its own precondition, or by asserting it
+    with a never-proven conveyor assertion (see Escape hatches below). <code>std::is_object_address</code> corresponds to P3285's
+    <code>std::object_address</code>; it is compile-time only, and is
+    either proven or the program is ill-formed.</li>
+  <li><b>Virtual functions.</b> An override of a conveyor virtual function
+    must itself be conveyor, so a call through a base class can rely on
+    the strictness of whatever override runs.</li>
+  <li><b>Callee preconditions.</b> A call from conveyor code (a conveyor
+    function's body, or a strict predicate) to a conveyor function must
+    establish that function's preconditions, or the program is ill-formed:
+    the callee's body is checked to be free of undefined behavior only
+    under them. Earlier conjuncts of a predicate, and conditions guarding a
+    call, count, so <code>b != 0 &amp;&amp; std::saturating_div(a, b) &gt; 0</code>
+    is accepted. Outside conveyor code, a conveyor function's other
+    preconditions are proof obligations, checked with
+    <code>-fcontract-conveyor-proofs</code>; its implicit
+    <code>is_object_address</code> preconditions, above, are required of
+    every caller.</li>
+</ul>
+<p>As in P2680, a compiler-generated or defaulted special member function
+  is conveyor if the corresponding special members of all its bases and
+  members are.</p>
+
+<h3>Escape hatches</h3>
+
+<p><b><code>conveyor(auto)</code></b>. A template can't always know
+  whether its specializations can be conveyor: <code>less&lt;T&gt;</code>
+  is conveyor exactly when <code>T</code>'s <code>operator&lt;</code> is.
+  A function template declared <code>conveyor(auto)</code> is conveyor for
+  each specialization that satisfies the rules, and an ordinary function
+  for each that doesn't, much like the deduction of <code>noexcept</code>.
+  A specialization that isn't conveyor is still usable from ordinary code;
+  it just can't be called from a conveyor function.</p>
+
+<p><b>Never-proven conveyor assertions</b>. Sometimes a programmer knows
+  something the analysis can't establish. A <code>contract_assert</code>
+  with the control object <code>never_proven_conveyor_v</code> has a
+  strict predicate, so it is still checked to be UB-free and
+  side-effect-free, but its claim is not re-proven from the facts already
+  established. It is trusted, and becomes a fact that later code can rely
+  on. Its run-time checking is unaffected.</p>
+
+<h3>Symbolic contracts</h3>
+<p>The implementation also has a second flavor of strict contracts,
+  symbolic contracts, whose predicates are never evaluated and may name
+  functions that are declared but not defined. A fact established by a
+  conveyor contract can discharge a symbolic obligation, but not the other
+  way around. Symbolic contracts are described in a separate paper,
+  <a href="https://wg21.link/p4425r0">P4425R0</a>.</p>
+
+<h2>The standard library's hardened preconditions</h2>
+
+<p>A hardened standard library checks preconditions such as "the index
+  is less than <code>size()</code>", "the container is not empty", or
+  "the divisor is not zero". The implementation expresses these checks in
+  two ways, selected by an opt-in build mode:</p>
+<ul>
+  <li><b>As <code>contract_assert</code> in the function body</b>, with a
+    strict control object. This is how the library's existing assertion
+    macro is expressed, so every hardened check becomes a strict
+    assertion without being rewritten.</li>
+  <li><b>As actual preconditions</b> on the function's declaration, for
+    example <code>pre&lt;conveyor_assert_v&gt;(n &lt; size())</code> on
+    <code>vector::operator[]</code>, <code>!empty()</code> on
+    <code>array::front()</code>, or <code>y != 0</code> on
+    <code>saturating_div</code>. A precondition, unlike an assertion in the
+    body, is visible at the call site, so callers can be checked against
+    it.</li>
+</ul>
+<p>The key observation is that the hardened preconditions of the standard
+  library are, by nature, free of side effects and of undefined behavior.
+  They compare sizes, test for emptiness, and compare against zero. That
+  makes them natural strict predicates. Turning them into strict
+  contracts mostly required declaring the functions they call, such as
+  <code>size()</code> and <code>empty()</code>, <code>conveyor</code>, not
+  rewriting the checks. In the implementation, 478 out of 509 of the library's
+  hardened assertions become strict assertions under this mode; 31 do
+  not, because they have conditions that call functions that can't be
+  conveyor (in the
+  atomics, <code>unique_ptr</code>, filesystem paths, the copy-on-write
+  string, <code>&lt;future&gt;</code>, <code>&lt;latch&gt;</code> and
+  <code>&lt;text_encoding&gt;</code>); those keep using an ordinary control
+  object.</p>
+<p>One consequence should be stated plainly: under this mode, the implicit
+  <code>is_object_address</code> preconditions of the library's conveyor
+  member functions apply to every call. A reference parameter of an
+  ordinary, non-conveyor function is not trusted to refer to an object,
+  since it might dangle, so calling a member function through it can't be
+  proven. Code that uses the strict mode makes its own functions
+  <code>conveyor</code>, which gives their reference parameters the same
+  implicit precondition.</p>
+
+<h3>Arithmetic in strict predicates</h3>
+
+<p>C++26's saturation arithmetic functions <code>std::saturating_add</code>,
+  <code>std::saturating_sub</code>, <code>std::saturating_mul</code> and
+  <code>std::saturating_cast</code> are declared <code>conveyor</code>.
+  They can't have undefined behavior: they clamp to the representable range
+  instead of overflowing. <code>std::saturating_div</code> can still divide
+  by zero, so it is declared <code>conveyor</code> together with the
+  precondition <code>pre&lt;conveyor_assert_v&gt;(y != 0)</code>.</p>
+
+<p>That gives strict predicates a way to do arithmetic. Built-in
+  arithmetic in a strict predicate must be provably free of overflow, which
+  for arbitrary arguments it isn't. The saturating functions are free of it
+  by construction:</p>
+
+<blockquote><pre>
+void f(int a, int b) pre&lt;conveyor_assert_v&gt;(a + b &lt; 100);                    // error: not provably free of overflow
+void g(int a, int b) pre&lt;conveyor_assert_v&gt;(std::saturating_add(a, b) &lt; 100); // OK
+void h(int a, int b) pre&lt;conveyor_assert_v&gt;(b != 0 &amp;&amp; std::saturating_div(a, b) &gt; 0); // OK
+void k(int a, int b) pre&lt;conveyor_assert_v&gt;(std::saturating_div(a, b) &gt; 0);  // error: b not provably nonzero
+</pre></blockquote>
+
+<p>For a comparison against a value in range, as here, the saturated
+  result gives the same answer as the mathematical one, so
+  <code>g</code>'s predicate means what it says. A predicate that calls
+  <code>saturating_div</code> must establish its precondition itself, as
+  <code>h</code> does with its first conjunct. Without it, as in
+  <code>k</code>, the predicate is rejected: a call from a strict predicate,
+  or from a conveyor function, to a conveyor function must establish that
+  function's preconditions, since its freedom from undefined behavior
+  depends on them.</p>
+
+<h2>Static analysis based on conveyors</h2>
+
+<h3>What the compiler checks</h3>
+
+<p>Because a strict predicate is guaranteed to be side-effect-free and
+  UB-free, it can be treated as a fact: after a call, the callee's strict
+  postcondition holds; before a call, the callee's strict precondition
+  must hold. The compiler uses this to check call sites against the
+  callee's declaration:</p>
+<ul>
+  <li>facts come from preconditions, postconditions and assertions, and
+    from the control flow of the function (for example, the condition of
+    an <code>if</code>);</li>
+  <li>an obligation at a call site is either proven, provably violated (an
+    error), or can't be verified (a warning, or an error for the strictest
+    control objects), with a note explaining why;</li>
+  <li>what can be proven includes <code>is_object_address</code>, nonzero
+    values, integer and floating-point value ranges, array bounds, and
+    arithmetic free of overflow, and a postcondition of one call can
+    discharge a precondition of the next;</li>
+  <li>a precondition may compare arithmetic of the callee's parameters and
+    of the fields they refer to, such as <code>pre(v - d &gt;= 0)</code>;
+    it is checked like any other, never passed over;</li>
+  <li>inside a loop, only what holds on every iteration is used: a value
+    the loop changes is known only by what its changes preserve, so
+    <code>total += i</code> is not proven free of overflow merely because
+    <code>total</code> starts at zero;</li>
+  <li>floating-point reasoning follows IEEE arithmetic: infinities and NaNs
+    are possible values, unless the program is compiled not to have them
+    (<code>-ffinite-math-only</code>), or a precondition such as
+    <code>std::isfinite(x)</code> rules them out. In the standard library's
+    strict mode (below), <code>std::isfinite</code>, <code>std::isinf</code>
+    and <code>std::isnan</code> are conveyor functions.</li>
+</ul>
+<p>Two separate guarantees are involved, and they shouldn't be confused.
+  The UB-freedom of conveyor code is mandatory. Proving that a precondition
+  actually holds at a call site covers the implicit
+  <code>is_object_address</code> preconditions by default; for other
+  predicates, it is enabled per contract by the control object (lenient
+  "analyzed" or strict "proven" variants) or by a compiler option. The
+  analysis is about values established by the program. Besides ranges of
+  values, it tracks comparisons of a value with another value or with the
+  result of a conveyor accessor, possibly offset by a constant, as in
+  <code>v.size() - i &gt; 10</code>; it doesn't reason about arbitrary
+  relations between variables. Arithmetic that is composed to establish a
+  fact is only trusted where its result is representable: a bound that
+  would overflow is unknown, not assumed.</p>
+<p>The implementation has two independent analysis engines, selected with
+  <code>-fcontract-analysis-engine=ast</code>, <code>gimple</code> or
+  <code>both</code>: one over the front end's abstract syntax trees, and
+  one over GIMPLE, GCC's intermediate representation, before optimization.
+  Both read the declared contracts directly. The GIMPLE engine works on
+  the compiler's own control-flow graph and SSA form, and uses its value
+  range analysis, so loops, branches and conversions are handled exactly
+  as the compiler sees them; the AST engine works on the program as
+  written, which keeps its diagnostics close to the source. The two
+  engines agree on the implementation's entire contracts test suite, and
+  differ only in precision: where one proves more than the other, both
+  are sound. Running them side by side has been a strong check of each:
+  several soundness bugs were found by one engine disagreeing with the
+  other.</p>
+
+<h3>Cross-analysis against P3362</h3>
+
+<table>
+  <tr><th>P3362's claim or requirement</th><th>What the implementation shows</th></tr>
+  <tr><td>For <code>func_b(func_a())</code>, a strict
+    <code>pred</code> lets the proof be built from declarations and call
+    sites alone.</td>
+    <td>A strict postcondition of one call discharges the strict
+    precondition of the next; only the declarations are used.</td></tr>
+  <tr><td>If <code>pred</code> is defined in another translation unit,
+    P2900 offers no proof ("game over").</td>
+    <td>The callees in the examples below are declared but not defined;
+    the proofs work from their declarations.</td></tr>
+  <tr><td>A virtual <code>pred</code> requires finding and analyzing the
+    final overrider under P2900.</td>
+    <td>An override of a conveyor virtual function must be conveyor, so a
+    proof doesn't depend on which override runs.</td></tr>
+  <tr><td>Each conveyor function is checked once, and the result reused
+    by any number of analyses.</td>
+    <td>A conveyor body is checked once, when it is compiled; call sites
+    consult only declarations.</td></tr>
+  <tr><td>The analysis is light enough to run during builds or in an
+    IDE.</td>
+    <td>The conveyor rules, including freedom from undefined behavior, are
+    checked in every compilation. The correctness proofs at call sites are
+    opt-in (<code>-fcontract-conveyor-proofs</code>, or per contract through
+    its control object), and run within the compilation too, from
+    declarations only: no separate tool, and no whole-program pass.</td></tr>
+  <tr><td>Strict contracts don't replace relaxed ones; both are
+    needed.</td>
+    <td>Both coexist, selected per contract by its control object.</td></tr>
+  <tr><td>Protection should hold regardless of whether other UB
+    protections are enabled.</td>
+    <td>The conveyor restrictions are mandatory whenever a strict control
+    object is used, independent of any other mode.</td></tr>
+</table>
+
+<h2>Examples</h2>
+
+<h3>Conveyor function bodies</h3>
+<blockquote><pre><code>bool less(int x, int y) conveyor { return x &lt; y; }          // OK
+int guarded(int x, int y) conveyor
+{ if (y != 0) return x / y; return 0; }                      // OK: the divisor is guarded
+
+int bump(int x) conveyor { counter = x; return 0; }          // error: modifies a global
+int fresh() conveyor { int* p = new int(1); return 0; }      // error: new-expression
+int peek(int* p) conveyor { int v = *p; return v; }          // error: p not provably an object
+int quot(int x, int y) conveyor { int q = x / y; return q; } // error: divisor not provably nonzero
+int calls(int x) conveyor { int r = helper(x); return r; }   // error: callee not conveyor
+</code></pre></blockquote>
+
+<h3>Call sites checked against declarations</h3>
+<blockquote><pre><code>// Definitions may be in another translation unit.
+int divide(int a, int b) conveyor pre&lt;sc::analyzed_conveyor_v&gt;(b != 0);
+int nonzero_hash(int x) conveyor post&lt;sc::conveyor_assert_v&gt;(r: r != 0);
+
+int guarded(int x)   { if (x != 0) return divide(10, x); return 0; } // proven
+int chained(int x)   { return divide(10, nonzero_hash(x)); }         // proven from the postcondition
+int unchecked(int x) { return divide(10, x); }                       // warning: cannot verify
+int zero()           { return divide(10, 0); }                       // error: provably violates
+</code></pre></blockquote>
+
+<h3>The implicit soundness precondition</h3>
+<blockquote><pre><code>int value(const int&amp; r) conveyor { return r; }   // implicitly: pre(is_object_address(&amp;r))
+
+int local()         { int x = 1; return value(x); } // proven: &amp;x is an object
+int through(int* p) { return value(*p); }           // error: *p not provably an object
+</code></pre></blockquote>
+
+<h3><code>conveyor(auto)</code></h3>
+<blockquote><pre><code>template &lt;class T&gt;
+bool less(const T&amp; a, const T&amp; b) conveyor(auto) { return a &lt; b; }
+
+bool use_plain(const Plain&amp; a, const Plain&amp; b) conveyor
+{ return less(a, b); }                 // less&lt;Plain&gt; is conveyor
+bool use_logged(const Logged&amp; a, const Logged&amp; b)
+{ return less(a, b); }                 // less&lt;Logged&gt; is an ordinary function: fine here
+bool strict(const Logged&amp; a, const Logged&amp; b) conveyor
+{ bool r = less(a, b); return r; }     // error: less&lt;Logged&gt; isn't conveyor
+</code></pre></blockquote>
+
+<h3>A never-proven conveyor assertion</h3>
+<blockquote><pre><code>int f(int x)
+{
+  int c = checksum(x) | 1;                              // odd, so never zero
+  contract_assert&lt;sc::never_proven_conveyor_v&gt;(c != 0); // UB-free, trusted, not re-proven
+  return divide(100, c);                                // proven from the trusted fact
+}
+</code></pre></blockquote>
+
+<h3>A hardened standard library precondition</h3>
+<blockquote><pre><code>std::vector&lt;int&gt; v{1, 2, 3};
+if (i &lt; v.size())
+  return v[i];   // proven: pre(n &lt; size()) on vector::operator[]
+return v[i];     // warning: cannot verify
+</code></pre></blockquote>
+
+<h2>Implementation experience</h2>
+
+<p>The design is implemented in a GCC branch, together with P4324's
+  control objects, and applied to libstdc++: 204 functions and function
+  templates across 44 headers are declared <code>conveyor</code> or
+  <code>conveyor(auto)</code>, 478 of its 509 hardened checks become strict
+  assertions, and 60 of those can instead be declared as preconditions. The
+  examples above are available on Compiler Explorer with the "x86-64 gcc
+  (P4324 contracts, and profiles)" compiler, using
+  <code>-std=c++26 -fcontracts -fcontract-control-objects</code>:</p>
+<ul>
+  <li>Conveyor function bodies:
+    <a href="https://godbolt.org/z/xqb7Y8Ks4">https://godbolt.org/z/xqb7Y8Ks4</a></li>
+  <li>Call sites checked against declarations:
+    <a href="https://godbolt.org/z/aqxrzEhhv">https://godbolt.org/z/aqxrzEhhv</a></li>
+  <li>The implicit soundness precondition:
+    <a href="https://godbolt.org/z/f6cT3jqon">https://godbolt.org/z/f6cT3jqon</a></li>
+  <li><code>conveyor(auto)</code>:
+    <a href="https://godbolt.org/z/Msz7vh7jx">https://godbolt.org/z/Msz7vh7jx</a></li>
+  <li>A never-proven conveyor assertion:
+    <a href="https://godbolt.org/z/dhPnTbxPP">https://godbolt.org/z/dhPnTbxPP</a></li>
+  <li>A hardened standard library precondition, additionally with
+    <code>-fcontract-conveyor-proofs -D_GLIBCXX_CONVEYOR_ASSERTIONS
+    -D_GLIBCXX_PRECONDITION_ASSERTIONS</code>:
+    <a href="https://godbolt.org/z/54EKPdsW8">https://godbolt.org/z/54EKPdsW8</a></li>
+</ul>
+
+<h2>Wording</h2>
+
+<p>To be supplied.</p>
+
+</body>
+</html>

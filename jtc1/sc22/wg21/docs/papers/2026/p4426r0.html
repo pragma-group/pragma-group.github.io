@@ -1,0 +1,288 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
+        "http://www.w3.org/TR/html4/loose.dtd">
+<html>
+<head>
+	<title>Contracts for (member) function pointers</title>
+
+	<style>
+	p {text-align:justify}
+	li {text-align:justify}
+	blockquote.note
+	{
+		background-color:#E0E0E0;
+		padding-left: 15px;
+		padding-right: 15px;
+		padding-top: 1px;
+		padding-bottom: 1px;
+	}
+	ins {color:#00A000}
+	del {color:#A00000}
+	</style>
+</head>
+<body>
+<address align=right>
+Document number: P4426R0<br/>
+Audience: EWG<br/>
+<br/>
+<br/>
+<a href="mailto:ville.voutilainen@gmail.com">Ville Voutilainen</a><br/>
+2026-10-23<br/>
+</address>
+<hr/>
+<h1 align=center>Contracts for (member) function pointers</h1>
+
+<h2>Abstract</h2>
+
+<p>This paper supplies a design and implementation exploration
+  for contracts on function pointers and member function pointers.
+</p>
+<p>The design, in a nutshell, is this: attach a contract onto a
+  pointer declaration. Don't attempt to carry any information
+  through pointer copies at run-time. Mismatched copies are
+  dealt with by a QoI warning.</p>
+
+<h2>Background</h2>
+
+<p>During the development of C++26 contracts, various audiences
+  requested the ability to have contracts on function pointers.</p>
+
+<p>SG21 looked at a proposal for "function usage types" (<a href="https://wg21.link/p3271">P3271</a>).
+  The problem with those is that they aren't function pointers. APIs that
+  want to or have to use function pointers wouldn't be able to be
+  modified to use function usage types.</p>
+
+<p>Various doubts were expressed about whether we can carry the
+  contract information along when function pointers are copied,
+  especially when passing them as parameters.</p>
+
+<p>But we don't need to. Nobody is asking for that. The audiences
+  that have requested contracts for function pointers, and commented
+  on C++26 contracts not being viable for them due to being insufficient,
+  are not asking for runtime conveyance of contract information
+  on function pointers. Said audiences recognize that would be an ABI
+  change we have no reason to think viable.</p>
+
+<p>So the approach taken in this paper is different, simpler, and
+  straightforward: merely attach the contract to a function pointer
+  declaration. Check the contract when a call is made using
+  that function pointer. Declarations of copies of such a pointer
+  may have the same contract, a different contract, or no contract
+  at all. Implementations can supply QoI warnings for the latter two cases.
+</p>
+
+<h2>Motivating example</h2>
+
+<p>Callback-taking C-style APIs are the canonical case. The callback
+  type is fixed by the API; the expectations on the callback are not
+  expressible today:</p>
+<blockquote><pre><code>int compare(const void* a, const void* b);
+
+int (*cmp)(const void* a, const void* b) pre(a != nullptr &amp;&amp; b != nullptr)
+    = compare;
+</code></pre></blockquote>
+<p>Every call through <code>cmp</code> checks the precondition. When
+  <code>cmp</code> is handed to an API whose parameter carries no
+  contract (say, <code>qsort</code>), calls made inside that API are
+  not checked. That is exactly the point where the QoI warning
+  described below fires.</p>
+
+<h2>The approach</h2>
+
+<p>A contract can be attached to a function pointer declaration:</p>
+<blockquote><pre><code>void f(int a, int b);
+
+void (*p)(int a, int b) pre(a &lt;= b) = f;
+</code></pre></blockquote>
+<p>and when called, the contract is checked on the call site:</p>
+<blockquote><pre><code>void h()
+{
+    p(1, 2); // OK
+    p(2, 1); // violation
+}
+</code></pre></blockquote>
+
+<p>A function parameter of pointer-to-function type may also have
+  a contract attached:</p>
+<blockquote><pre><code>void g(void (*p)(int a, int b) pre(a &lt;= b), int a, int b)
+{
+    p(a, b);
+}
+
+void h2()
+{
+    g(p, 1, 2); // OK
+    g(p, 2, 1); // violation
+}
+</code></pre></blockquote>
+
+<h3>Which contracts are checked</h3>
+
+<p>The contract on the pointer declaration governs every call made
+  through that pointer, regardless of which function the pointer
+  currently points to. The pointed-to function's own contract
+  assertions, if any, are evaluated as specified in C++26; the
+  pointer's contract does not replace them. In a call through
+  a pointer with a precondition to a function with a precondition,
+  the pointer's precondition is evaluated first, then the function's.
+  Postconditions are evaluated in the reverse order.</p>
+
+<h3>Postconditions</h3>
+
+<p>Postconditions work as for functions, including a result name:</p>
+<blockquote><pre><code>int add(int a, int b);
+
+int (*fp)(const int a, const int b) post(r: r == a + b) = add;
+</code></pre></blockquote>
+<p>The C++26 rule that a non-reference parameter odr-used in a
+  postcondition must be declared <code>const</code> applies to the
+  parameters of the declarator as well.</p>
+
+<h3>Member function pointers</h3>
+
+<p>A pointer to member function may carry a contract. In the
+  predicate, <code>this</code> refers to the object expression of
+  the call, and the cv- and ref-qualifiers of the member function
+  type apply to it:</p>
+<blockquote><pre><code>struct C {
+    int field;
+    int get(int x) const;
+};
+
+int (C::*mfp)(int x) const pre(this->field &gt;= 0 &amp;&amp; x &gt;= 0) = &amp;C::get;
+
+void k(const C&amp; obj)
+{
+    (obj.*mfp)(1); // checks obj.field &gt;= 0 &amp;&amp; 1 &gt;= 0
+}
+</code></pre></blockquote>
+
+<h3>Where a contract can be attached</h3>
+
+<p>A contract can be attached to the declarator of any of the
+  following, when its type is pointer to function, reference to
+  function, or pointer to member function:</p>
+<ul>
+  <li>a variable, at namespace or block scope,</li>
+  <li>a function parameter,</li>
+  <li>a static data member,</li>
+  <li>a non-static data member; the contract is checked on a call
+    such as <code>obj.fp(a, b)</code>,</li>
+  <li>a reference to function, e.g.
+    <code>void (&amp;rf)(int a, int b) pre(a &lt;= b) = f;</code>,</li>
+  <li>a variable template; each specialization checks its own
+    condition:</li>
+</ul>
+<blockquote><pre><code>template &lt;class R&gt;
+R (*pf)(R x) pre(x &gt;= 0);
+</code></pre></blockquote>
+
+<h3>The contract is not part of the type</h3>
+
+<p>The contract belongs to the declaration, not to the type.
+  <code>decltype(p)</code> is <code>void(*)(int, int)</code>; there is
+  no overloading on, deduction of, or conversion between contracts.
+  This is what keeps the design ABI-neutral.</p>
+
+<h2>QoI warning for mismatched copies</h2>
+
+<p>Since copies don't convey contracts, an implementation can warn
+  when a copy loses or changes one. The implementation (see below)
+  warns when a function or function-pointer value is copied (by
+  initialization, assignment, or as a function argument) and:</p>
+<ul>
+  <li>the source carries a contract and the destination carries none,
+    since the source's contract would be silently unenforced through
+    the destination, or</li>
+  <li>source and destination both carry contracts, and they differ.</li>
+</ul>
+<p>It does not warn when an uncontracted function is stored into a
+  contracted pointer, since the destination's contract governs. No
+  attempt is made to reason about whether one contract implies another;
+  only exact matches are considered equivalent. An explicit cast to the
+  destination's type silences the warning.</p>
+<blockquote><pre><code>int f(int x) pre(x &gt; 0);
+int (*fp)(int x);  // no contract of its own
+fp = f;            // warning: f's contract is not enforced through fp
+</code></pre></blockquote>
+
+<h2>Implementation experience</h2>
+
+<p>The design is implemented in a GCC branch, including all of the
+  declaration kinds listed above, member function pointers with cv- and
+  ref-qualifiers, templates, and the
+  <code>-Wfunction-pointer-contract-mismatch</code> warning.</p>
+
+<p>A runnable example of the examples in this paper, using the
+  "x86-64 gcc (P4324 contracts, and profiles)" compiler on Compiler
+  Explorer, is available at
+  <a href="https://godbolt.org/z/5PYr5orfe">https://godbolt.org/z/5PYr5orfe</a>.
+  It shows precondition violations reported for calls through a
+  contracted pointer variable, a contracted parameter, a contracted
+  member function pointer, and two specializations
+  (<code>pf&lt;int&gt;</code> and <code>pf&lt;double&gt;</code>) of a
+  contracted variable template, and the mismatch warning for copying a
+  contracted pointer into an uncontracted one.</p>
+
+<h2>Out of scope</h2>
+
+<ul>
+  <li>Alias declarations: a contract cannot be attached to a
+    <code>typedef</code> or an alias-declaration.</li>
+  <li>Arrays of function pointers, and pointers to pointers to
+    functions: the contract belongs to a declaration, not to a type,
+    and the array elements and the pointed-to pointers are not
+    declarations, so those types can't carry the contract
+    information.</li>
+</ul>
+
+<h2>Not proposed: contracts on function objects</h2>
+
+<p>The same approach extends beyond pointers. The implementation also
+  allows attaching a contract to the declaration of an object of class
+  type with a function call operator, such as a function object, a
+  lambda, or a <code>std::function</code>; the contract is checked on
+  every call through that object. On a function object, the contract
+  specifier must be written with angle brackets, as
+  <code>pre&lt;&gt;(...)</code> or <code>post&lt;&gt;(...)</code>; plain
+  <code>pre(...)</code> is not accepted there. The empty angle brackets
+  are required to disambiguate parsing: a contract on a function pointer
+  follows a function declarator's parameter list, where <code>pre</code>
+  and <code>post</code> can only be contract specifiers, but a function
+  object's declarator has no parameter list, so without the angle
+  brackets <code>pre</code> and <code>post</code> after the declarator
+  would be indistinguishable from ordinary identifiers. The parameter names must
+  be introduced by a binder list; the names of the function call
+  operator's own parameters are not visible to the contract:</p>
+<blockquote><pre><code>struct adder { int operator()(int a, int b) const; };
+
+adder add pre&lt;&gt;(a, b: a &gt; 0 &amp;&amp; b &gt; 0);
+std::function&lt;int(int, int)&gt; fn pre&lt;&gt;(x, y: x &lt;= y);
+</code></pre></blockquote>
+<p>A binder list names the parameters in order. In a postcondition
+  of a callable with a non-void return type, the first name introduces
+  the result and the remaining names the parameters; with a void return
+  type, there is no result to name and the list names only the
+  parameters:</p>
+<blockquote><pre><code>adder checked post&lt;&gt;(r, a, b: r == a + b);           // r: the result; a, b: the parameters
+std::function&lt;void(int, int)&gt; g post&lt;&gt;(x, y: x &lt;= y); // void: no result name
+std::function&lt;int(int)&gt; half post&lt;&gt;(r: r &gt;= 0);       // a single name is the result
+</code></pre></blockquote>
+<p>A single name in a postcondition introduces the result if the
+  callable returns non-void, as in C++26. If the callable returns void
+  and has exactly one parameter, there is no result to name, and the
+  single name names that parameter instead:</p>
+<blockquote><pre><code>std::function&lt;void(int)&gt; sink post&lt;&gt;(x: x &gt;= 0);     // void: x names the parameter
+</code></pre></blockquote>
+<p>A result name on a function returning void is ill-formed in C++26,
+  so this rule gives meaning only to a previously ill-formed form.</p>
+
+<p>This paper proposes neither contracts on function objects nor
+  binder lists; they are mentioned only to show that the approach
+  generalizes.</p>
+
+<h2>Wording</h2>
+
+<p>To be supplied.</p>
+
+</body>
+</html>

@@ -1,0 +1,1181 @@
+<!-- saved from url=(0044)https://isocpp.org/files/papers/P4173R0.html -->
+<html>
+
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+
+
+
+  <title>A range facility for mdspan
+  </title>
+  <style type="text/css">
+    body {
+      font-variant-ligatures: none;
+    }
+
+    p {
+      text-align: justify
+    }
+
+    li {
+      text-align: justify
+    }
+
+    blockquote.note,
+    div.note {
+      background-color: #E0E0E0;
+      padding-left: 15px;
+      padding-right: 15px;
+      padding-top: 1px;
+      padding-bottom: 1px;
+    }
+
+    p code {
+      color: navy
+    }
+
+    ins p code {
+      color: #00A000
+    }
+
+    p ins code {
+      color: #00A000
+    }
+
+    p del code {
+      color: #A00000
+    }
+
+    ins {
+      color: #00A000
+    }
+
+    del {
+      color: #A00000
+    }
+
+    table#boilerplate {
+      border: 0
+    }
+
+    table#boilerplate td {
+      padding-left: 2em
+    }
+
+    table.bordered,
+    table.bordered th,
+    table.bordered td {
+      border: 1px solid;
+      text-align: center;
+    }
+
+    ins.block {
+      color: #00A000;
+      text-decoration: none
+    }
+
+    del.block {
+      color: #A00000;
+      text-decoration: none
+    }
+
+    #hidedel:checked~* del,
+    #hidedel:checked~* del * {
+      display: none;
+      visibility: hidden
+    }
+  </style>
+</head>
+
+<body data-new-gr-c-s-check-loaded="14.1282.0" data-gr-ext-installed="">
+  <table id="boilerplate">
+    <tbody>
+      <tr>
+        <td>Document number</td>
+        <td>P4173R0</td>
+      </tr>
+      <tr>
+        <td>Date</td>
+        <td>2026-04-15</td>
+      </tr>
+      <tr>
+        <td>Audience</td>
+        <td>LEWG</td>
+      </tr>
+      <tr>
+        <td>Reply-to</td>
+        <td>Hewill Kang &lt;hewillk@gmail.com&gt;</td>
+      </tr>
+    </tbody>
+  </table>
+  <hr>
+  <h1>
+    A range facility for <code>mdspan</code>
+  </h1>
+  <ul>
+    <li>
+      <ul>
+        <li>Abstract</li>
+        <li>Revision history</li>
+        <li>Discussion</li>
+        <li>Design</li>
+        <li>Implementation experience</li>
+        <li>Proposed change</li>
+        <li>Acknowledgements</li>
+      </ul>
+    </li>
+  </ul>
+  <a name="Abstract"></a>
+  <h2>Abstract</h2>
+  <p>
+    Standard <code>mdspan</code> accessors, such as <code>default_accessor</code>,
+    are specialized for use with raw pointers. While <code>mdspan</code>'s design allows for custom accessors, providing
+    a standardized iterator-based accessor simplifies integration with ranges such as views and
+    containers.</p>
+  <p>This paper proposes <code>iterator_accessor</code>, which leverages
+    <code>random_access_iterator</code> to decouple multi-dimensional views from physical memory continuity.
+    Furthermore, it introduces new range-based constructors (<code>from_range_t</code>) for <code>mdspan</code> that
+    enable overhead-free
+    integration with any random-access range.
+  </p>
+  <p>
+    This new interface is both easier to use and much safer. Since a range knows its own size, <code>mdspan</code> can
+    now
+    automatically check if the dimensions fit, catching errors early at compile-time or during runtime. Additionally,
+    using ranges instead of raw pointers prevents slicing bugs, where a pointer to a derived class is accidentally
+    treated as a base class pointer, leading to memory corruption.</p>
+  <a name="Revision history"></a>
+  <h2>Revision history</h2>
+  <h3>R0</h3>
+  <p>Initial revision.</p>
+  <p></p>
+
+  <p></p>
+  <a name="Discussion"></a>
+  <h2>Discussion</h2>
+  <p>
+    By default, <code>mdspan</code> provides accessors optimized for contiguous memory via raw pointers. Although
+    designed as a
+    general-purpose view, the standard <code>default_accessor</code> and <code>aligned_accessor</code> are strictly
+    coupled with pointer-based data handles.
+  </p>
+  <p>Take <code>default_accessor</code> as an example:
+  </p>
+  <pre>  template&lt;class ElementType&gt;
+  struct default_accessor {
+    using offset_policy = default_accessor;
+    using element_type = ElementType;
+    using reference = ElementType&amp;;
+    using data_handle_type = <span style="color:#00A000;font-weight:bold">ElementType*</span>;
+
+    constexpr default_accessor() noexcept = default;
+    template&lt;class OtherElementType&gt;
+      constexpr default_accessor(default_accessor&lt;OtherElementType&gt;) noexcept;
+    constexpr reference <span style="color:#00A000;font-weight:bold">access</span>(data_handle_type p, size_t i) const noexcept;
+    constexpr data_handle_type <span style="color:#00A000;font-weight:bold">offset</span>(data_handle_type p, size_t i) const noexcept;
+  };
+</pre>
+  <p>It performs two core operations:</p>
+  <li><code>access(p, i)</code>: Returns <code>p[i]</code>.</li>
+  <li><code>offset(p, i)</code>: Returns <code>p + i</code>.</li>
+  <p>These are the fundamental operations defined by the <code>random_access_iterator</code>. A random-access iterator
+    models sequences that support constant-time indexing and arbitrary offsets. The fact that
+    <code>default_accessor</code> mirrors these operations suggests that
+    <code>mdspan</code> can support iterator-based data handles, making an iterator-based accessor a
+    natural extension.
+  </p>
+  <p>
+    By introducing <code>iterator_accessor</code> as follows:</p>
+  <pre>  template&lt;random_access_iterator I&gt;
+  struct iterator_accessor {
+    using offset_policy    = iterator_accessor;
+    using data_handle_type = I;
+    using reference        = iter_reference_t&lt;I&gt;;
+    using element_type     = remove_reference_t&lt;reference&gt;;
+
+    constexpr iterator_accessor() noexcept = default;
+
+    constexpr reference <span style="color:#00A000;font-weight:bold">access</span>(data_handle_type p, iter_difference_t&lt;I&gt; i) const 
+      { return p[i]; }
+    constexpr data_handle_type <span style="color:#00A000;font-weight:bold">offset</span>(data_handle_type p, iter_difference_t&lt;I&gt; i) const 
+      { return p + i; }
+  };</pre>
+  <p>
+    Any type satisfying <code>random_access_iterator</code> can serve as the data handle. The
+    standard
+    <code>default_accessor&lt;<span style="color:#00A000;font-weight:bold">T</span>&gt;</code> is conceptually and
+    functionally
+    equivalent to <code>iterator_accessor&lt;<span style="color:#00A000;font-weight:bold">T*</span>&gt;</code>, which
+    suggests that <code>default_accessor</code> is a specialization of a more general <i>iterator</i>-based model,
+    rather than a fundamentally distinct <i>pointer</i>-based design.
+  </p>
+  <p>
+    This provides a standardized mechanism to bridge abstract data sequences with multi-dimensional indexing,
+    eliminating
+    the
+    need to reinvent access logic.</p>
+  <p>Additionally, <code>iterator_accessor</code> enables <code>mdspan</code> to support
+    ranges yielding proxy references, a capability not supported in pointer-based accessors.
+  </p>
+  <p>With the following existing CTAD:</p>
+  <pre>  template&lt;class MappingType, class AccessorType&gt;
+    mdspan(const typename AccessorType::<span style="color:#00A000;font-weight:bold">data_handle_type</span>&amp;, const MappingType&amp;,
+           const AccessorType&amp;)
+      -&gt; mdspan&lt;typename AccessorType::<span style="color:#00A000;font-weight:bold">element_type</span>, typename MappingType::extents_type,
+                typename MappingType::layout_type, AccessorType&gt;;</pre>
+  <p><code>mdspan</code> can be instantiated with minimal boilerplate:</p>
+  <pre>  auto map_3x3 = layout_right::mapping(extents(3, 3));
+  auto r = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  auto ms = mdspan(r.begin(), map_3x3, iterator_accessor&lt;decltype(r.begin())&gt;{});  <span style="color:#00A000;font-weight:bold">// mdspan&lt;const int, ...&gt;, equivalent to mdspan(l.begin(), 3, 3)</span></pre>
+  <p>Additionally, this paper introduces the <code>from_range_t</code> constructor for <code>mdspan</code>.
+    It allows users to construct <code>mdspan</code> directly from any <code>random_access_range</code>
+    with significantly cleaner syntax:</p>
+
+  <p>Example 1: Integration with Non-contiguous Ranges</p>
+  <pre>  // helper function to simplify spelling of ranges::to&lt;mdspan&gt;
+  auto as_mdspan = [](auto... exts) { return ranges::to&lt;mdspan&gt;(exts...); };
+
+  auto grid_10x10 = views::iota(0) | as_mdspan(10, 10); <span style="color:#00A000;font-weight:bold">// mdspan&lt;const int, ...&gt;</span>
+
+  auto zeros = views::repeat(0);
+  auto zero_10x10 = zeros | as_mdspan(10, 10);          <span style="color:#00A000;font-weight:bold">// mdspan&lt;const int, ...&gt;</span>
+
+  auto reg = simd::vec&lt;float&gt;(0.42);
+  auto mat_2x2 = mdspan(from_range, reg, 2, 2);         <span style="color:#00A000;font-weight:bold">// mdspan&lt;const float, ...&gt;</span></pre>
+  <p>Example 2: Handling Proxy References</p>
+  <pre>  auto r = vector{true, false, true, false};
+  auto ms  = mdspan(from_range, r, 2, 2);                   <span style="color:#00A000;font-weight:bold">// mdspan&lt;bool, ...&gt;</span>
+  auto cms = mdspan(from_range, views::as_const(r), 2, 2);  <span style="color:#00A000;font-weight:bold">// mdspan&lt;const bool, ...&gt;</span></pre>
+  <p>Example 3: Compile-time and Runtime Size Validation</p>
+  <pre>  array&lt;int, 12&gt; arr{};
+  auto m1 = mdspan(from_range, arr, cw&lt;3&gt;, cw&lt;4&gt;);   // ok
+  auto m2 = mdspan(from_range, arr, cw&lt;4&gt;, cw&lt;4&gt;);   // <span style="color:#C80000;font-weight:bold">compile-time error</span>
+
+  vector&lt;float&gt; v(15);
+  auto m3 = mdspan(from_range, v, 3, 5);             // ok
+  auto m4 = mdspan(from_range, v, 4, 5);             // <span style="color:#C80000;font-weight:bold">runtime assert</span></pre>
+  <p>Example 4: Compile-time Array Slicing protection</p>
+  <pre>  struct Base {};
+  struct Derived : Base {};
+  Derived data[4];
+  auto m1 = mdspan&lt;Base, dims&lt;2&gt;&gt;(data, 2, 2);             // this is currently ok
+  auto m2 = mdspan&lt;Base, dims&lt;2&gt;&gt;(from_range, data, 2, 2); // <span style="color:#C80000;font-weight:bold">compile-time error</span></pre>
+  <p>Example 5: Integration with Range adaptors</p>
+  <pre>  vector&lt;int&gt; v1{1, 2, 3}, v2{4, 5}, v3{};
+  array a{6, 7, 8};
+  auto s = views::single(9);
+  auto r = views::concat(v1, v2, v3, a, s);
+  auto ms = mdspan(from_range, r, 3, 3);                <span style="color:#00A000;font-weight:bold">// mdspan&lt;int, ...&gt;</span>
+  
+  vector x_coords = {0, 10, 20};
+  vector y_coords = {0, 5};
+  vector z_coords = {0, 100};
+  // Represents a 3D grid of coordinate tuples: (x, y, z)
+  auto coord_grid = views::cartesian_product(x_coords, y_coords, z_coords);
+  auto points = coord_grid | as_mdspan(x_coords.size(), y_coords.size(), z_coords.size());  <span style="color:#00A000;font-weight:bold">// mdspan&lt;tuple&lt;int, int, int&gt;, ...&gt;</span>
+  auto [x, y, z] = points[1, 0, 1];</pre>
+  <p>Example 6: Enabling Multi-dimensional Move Semantics (with <a
+      href="../2025/p3242r1.html">P3242</a>)</p>
+  <pre>  auto r = v | views::as_rvalue;
+  auto ms = mdspan(from_range, r, 3, 3);
+  linalg::copy(ms, dst);</pre>
+  <p>Example 7: Multi-dimensional Type Erasure for Contiguous Ranges</p>
+  <pre>  void as_1d_span(span&lt;const int&gt;);
+  as_1d_span(vector{1, 2, 3, 4});
+  as_1d_span(array {1, 2, 3, 4});
+  as_1d_span(views::single(42) | views::as_const); // this is currently ok
+
+  void as_2d_span(mdspan&lt;const int, dims&lt;2&gt;&gt;);
+  as_2d_span( {from_range, vector{1, 2, 3, 4},                  2, 2} );
+  as_2d_span( {from_range, array {1, 2, 3, 4, 5, 6},            2, 3} );
+  as_2d_span( {from_range, views::single(42) | views::as_const, 1, 1} );</pre>
+  <p>Example 8: SoA-to-AoS mapping via <code>views::zip</code></p>
+  <pre>  vector pos_x = {0.0, 1.0, 2.0, 3.0};
+  vector pos_y = {0.0, 0.5, 1.0, 1.5};
+  vector mask = {1, 0, 1, 0};
+
+  auto positions = views::zip(pos_x, pos_y, mask);
+  auto ms  = positions | as_mdspan(2, 2);                    <span style="color:#00A000;font-weight:bold">// mdspan&lt;tuple&lt;double, double, int&gt;, ...&gt;</span>
+  auto cms = positions | views::as_const | as_mdspan(2, 2);  <span style="color:#00A000;font-weight:bold">// mdspan&lt;const tuple&lt;double, double, int&gt;, ...&gt;</span>
+
+  auto [x, _, active] = ms[1, 0]; 
+  if (active) {
+    x += 10.0f;
+  }</pre>
+  <p>Example 9: Abstracting Hardware Strides via <code>views::stride</code></p>
+  <pre>  // Physical buffer: Data is interleaved or padded (e.g., 128-bit alignment)
+  vector&lt;float&gt; hardware_buffer = { /* large padded data */ };
+  auto ms = hardware_buffer | views::stride(4) | as_mdspan(4, 4); <span style="color:#00A000;font-weight:bold">// mdspan&lt;float, ...&gt;</span></pre>
+  <a name="Design"></a>
+  <h2>Design</h2>
+  <h3>Deduction of <code>element_type</code></h3>
+  <p> A critical requirement of <code>mdspan</code> is
+    that its first template argument,
+    <code>ElementType</code>, must match the
+    accessor's <code>element_type</code>. Furthermore, <code>mdspan::value_type</code> is strictly defined as
+    <code>remove_cv_t&lt;element_type&gt;</code>.
+  </p>
+  <p>Earlier iterations of this design attempted to define <code>element_type</code> as
+    <code>remove_reference_t&lt;iter_reference_t&lt;I&gt;&gt;</code>.
+  </p>
+  <p>
+    While this preserves <code>const</code>-qualification for contiguous iterators (e.g.,
+    <code>const float*</code> results
+    in <code>const float</code>), it fails for proxy iterators. For instance, with
+    <code>vector&lt;bool&gt;</code>
+    or
+    <code>views::zip</code>, this would force <code>element_type</code> to be the
+    <code>vector&lt;bool&gt;::reference</code> or <code>tuple&lt;double&amp;, int&amp;&gt;</code>,
+    which unnecessarily couples the <code>mdspan</code> type to the internal implementation of the accessor and breaks
+    the expectation that <code>value_type</code> represents the underlying data.
+  </p>
+  <p>The <code>element_type</code> should be defined as a <i>cv</i>-qualified version of
+    <code>iter_value_t&lt;I&gt;</code>.
+    This allows the accessor to return a proxy object through <code>operator[]</code> while letting <code>mdspan</code>
+    maintain a clean, readable <code>element_type</code> such as plain <code>bool</code>.
+  </p>
+  <p>
+    The determination of <code>const</code>-qualification can be performed by
+    the C++23 constant-iterator (<a href="https://eel.is/c++draft/const.iterators.alias">[const.iterators.alias]</a>)
+    framework from <a href="../2022/p2278r4.html">P2278</a>.
+    By utilizing the <code><i>constant-iterator</i></code> concept checking, the accessor can determine if the iterator
+    is read-only, regardless of whether it returns a true reference or a proxy.
+    If the iterator is a <code><i>constant-iterator</i></code>, <code>element_type</code> is deduced as
+    <code>const iter_value_t&lt;I&gt;</code>; otherwise, it is simply <code>iter_value_t&lt;I&gt;</code>.
+  </p>
+  <p>An alternative approach would be to use <code>indirectly_writable&lt;I, iter_value_t&lt;I&gt;&gt;</code> to detect
+    mutability;
+    However, this can be problematic for certain iterator adapters. For instance, <code>move_iterator</code> is
+    generally not <code>indirectly_writable&lt;int&gt;</code> because its <code>operator*</code>
+    returns an rvalue reference, which cannot be the target of an assignment:</p>
+  <pre>  vector v = {1, 2, 3};
+  move_iterator it(v.begin());
+  *it = 42; // <span style="color:#C80000;font-weight:bold">error: using rvalue as lvalue</span></pre>
+  <p>In this case, <code>indirectly_writable</code> would incorrectly categorize <code>move_iterator</code> as a
+    constant iterator, forcing
+    <code>element_type</code> to be <code>const int</code>. Therefore, the
+    author prefers using the
+    <code><i>constant-iterator</i></code> concept as it more accurately captures the semantic intent of read-only
+    access.
+  </p>
+  <p>For proxy iterators,
+    we only consider <code>const</code>-qualification and do not attempt to propagate <code>volatile</code>.
+    This is a deliberate simplification, as <code>volatile</code> is generally less common in high-level proxy scenarios
+    compared to <code>const</code>.
+    Furthermore, it is non-trivial to determine a canonical <code>element_type</code> when the underlying range returns
+    complex proxy reference, such as
+    <code>tuple&lt;volatile int&amp;, int&amp;, const int&amp;&gt;</code>.
+  </p>
+  <h3>Support for Conversions</h3>
+  <p>A key design principle for accessor is the strict mirroring of conversion semantics from the underlying data
+    handle, for example, from <code>iterator</code> to <code>const_iterator</code>.
+    The relationship between <code>iterator_accessor&lt;I&gt;</code> and <code>iterator_accessor&lt;I2&gt;</code> must
+    faithfully reflect the relationship between the iterators <code>I</code> and <code>I2</code>.</p>
+  <p>If an iterator <code>I</code> is constructible from <code>I2</code>, but <code>I2</code> is
+    not implicitly convertible to <code>I</code>, the accessor must maintain this exact distinction. To align with the
+    design intent of <code>mdspan</code>, the conversion constructor can be defined as:</p>
+  <pre>  template&lt;typename I2&gt;
+    requires is_constructible_v&lt;I, I2&gt;
+      explicit(!is_convertible_v&lt;I2, I&gt;)
+        constexpr iterator_accessor(iterator_accessor&lt;I2&gt;) noexcept {}</pre>
+  <p>By using <code>explicit(!is_convertible_v&lt;I2, I&gt;)</code>, the accessor correctly inherits the implicitness of
+    the underlying iterator.
+    This ensures that <code>mdspan</code> conversion works exactly as the user expects based on the behavior of their
+    chosen iterator type. These conversions must also be constrained to prevent unsafe
+    pointer-to-derived to pointer-to-base transitions that would invalidate multidimensional indexing.
+  </p>
+  <p>
+    It is reasonable for <code>iterator_accessor</code> to support construction from a <code>default_accessor</code>.
+    This reflects the standard behavior where various iterator adaptors can
+    be naturally initialized from raw pointers.
+    This allows a pointer-based <code>mdspan</code> to be used as a source for a range-aware <code>mdspan</code> without
+    friction:</p>
+  <pre>  int arr[] = {1, 2, 3, 4, 5, 6};
+  mdspan legacy_ms(arr, 2, 3);
+  mdspan&lt;int, dims&lt;2&gt;, layout_right,
+         <span style="color:#00A000;font-weight:bold">iterator_accessor&lt;move_iterator&lt;int*&gt;&gt;</span>&gt; move_ms(legacy_ms); // ok, default_accessor -&gt; iterator_accessor
+  mdspan&lt;int, dims&lt;2&gt;, layout_right,
+         <span style="color:#00A000;font-weight:bold">iterator_accessor&lt;reverse_iterator&lt;move_iterator&lt;int*&gt;&gt;&gt;</span>&gt; r_move_ms(move_ms); // ok, iterator_accessor -&gt; iterator_accessor</pre>
+
+  <p>
+    It is also meaningful to provide conversion operators from <code>iterator_accessor</code> to
+    <code>default_accessor</code>, as certain contiguous iterators, such as
+    <code>basic_const_iterator&lt;int*&gt;</code> can convert to a <code>const int*</code>
+    pointer. If a contiguous iterator can already be unwrapped into a pointer, preventing the <code>mdspan</code> itself
+    from doing
+    so would create an unnecessary and inconsistent restriction.
+  </p>
+
+  <h3>Offset Type in <code>access</code>/<code>offset</code></h3>
+  <p>According to the <a href="https://eel.is/c++draft/mdspan.accessor">[mdspan.accessor]</a> requirements, those
+    two functions take a <code>size_t</code> offset, as the accessor is intended to be decoupled from and
+    unaware of the specific <code>index_type</code> used by the layout
+    mapping.</p>
+  <p>
+    The design adheres to this by using <code>size_t</code> at the interface and performing an internal
+    <code>static_cast&lt;iter_difference_t&lt;I&gt;&gt;(i)</code>.
+  </p>
+  <p>This is necessary as iterator
+    models are
+    only guaranteed to support arithmetic with their <code>difference_type</code>. Furthermore, we require that
+    <code>i</code> be representable in <code>difference_type</code> as a
+    precondition, guaranteeing that the mapping remains well-defined.
+  </p>
+  <h3>New Range Constructor for <code>mdspan</code></h3>
+  <p>
+    If only <code>iterator_accessor</code> were introduced, the most direct way to create a iterator-based
+    <code>mdspan</code> would remain verbose
+    with spelling <code>r.begin()</code> twice:
+  </p>
+  <pre>  auto map_3x3 = layout_right::mapping(extents(3, 3));
+  auto ms = mdspan(r.<span style="color:#00A000;font-weight:bold">begin()</span>, map_3x3, iterator_accessor&lt;decltype(r.<span style="color:#00A000;font-weight:bold">begin()</span>)&gt;{});
+</pre>
+  <p>Instead, we provide a clearer, range-aware interface as follows (we do not currently provide overloads of
+    <code>array</code> or <code>span</code>
+    as extents, to keep the interface minimal):
+  </p>
+  <pre>  template&lt;ranges::random_access_range R, class... OtherIndexTypes&gt;
+    requires ranges::borrowed_range&lt;R&gt; 
+  constexpr mdspan(<span style="color:#00A000;font-weight:bold">from_range_t</span>, R&amp;&amp; r, OtherIndexTypes... exts)
+    : <i>ptr_</i>(ranges::begin(r)), ...
+
+  template&lt;ranges::random_access_range R, class... Integrals&gt;
+    requires (is_convertible_v&lt;Integrals, size_t&gt; &amp;&amp; ...)
+    mdspan(from_range_t, R&amp;&amp;, Integrals...)
+      -&gt; mdspan&lt;typename iterator_accessor&lt;ranges::iterator_t&lt;R&gt;&gt;::<span style="color:#00A000;font-weight:bold">element_type</span>,
+                extents&lt;size_t, <i>maybe-static-ext</i>&lt;Integrals&gt;...&gt;,
+                layout_right,
+                <span style="color:#00A000;font-weight:bold">iterator_accessor</span>&lt;ranges::iterator_t&lt;R&gt;&gt;&gt;;</pre>
+  <p>
+    Above, the requirement for <code>borrowed_range</code> is a safety guard: it ensures the mdspan does not
+    outlive its underlying storage.
+    The constructor initializes the data handle directly via <code>ranges::begin(r)</code>. This allows users to spell
+    it out simply with:</p>
+  <pre>  auto ms = mdspan(from_range, r, 3, 3);
+</pre>
+  <p>
+    Or via <code>ranges::to</code>, as it natively supports <code>from_range_t</code> tag-dispatched constructors
+    according to <a href="https://eel.is/c++draft/ranges#range.utility.conv.to-2.1.2">[range.utility.conv.to]</a>:</p>
+  <pre>  auto ms = r | ranges::to&lt;mdspan&gt;(3, 3);
+</pre>
+  <p>
+    It is worth noting that <code>ranges::to&lt;mdspan&gt;</code> is already supported under the current standard for
+    raw arrays. For instance, the following is already <a href="https://godbolt.org/z/7fs88rKGG">well-formed</a> based
+    on <a href="https://eel.is/c++draft/ranges#range.utility.conv.to-2.1.1">[range.utility.conv.to]</a>:
+  </p>
+  <pre>  int arr[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  auto ms_r0           = arr | ranges::to&lt;mdspan&gt;();         // <span style="color:red;font-weight:bold">mdspan&lt;int, extents&lt;size_t, 12&gt;, ...&gt;</span>
+  auto ms_r1_12        = arr | ranges::to&lt;mdspan&gt;(12);       // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t, dynamic_extent&gt;, ...&gt;</span>
+  auto ms_r2_3x4       = arr | ranges::to&lt;mdspan&gt;(3, 4);     // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t, dynamic_extent, dynamic_extent&gt;, ...&gt;</span>
+  auto ms_r3_2x2x3     = arr | ranges::to&lt;mdspan&gt;(2, 2, 3);  // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t, dynamic_extent, dynamic_extent, dynamic_extent&gt;, ...&gt;</span></pre>
+  <p>Since <code>ranges::to</code> attempts direct construction <code>mdspan(arr, exts...)</code>, which happens to
+    match <code>mdspan</code>'s pointer-based constructor via implicit decay.</p>
+  <p>(While some might find the use of <code>ranges::to</code> to produce a view-like object unusual, the author
+    maintains that
+    this is a natural and highly desirable pattern, as detailed in <a
+      href="https://open-std.org/jtc1/sc22/wg21/docs/papers/2025/p3544r0.html">P3544</a>
+    (<code>ranges::to&lt;view&gt;</code>), but that's another topic)
+  </p>
+  <p>By adding the <code>from_range_t</code> constructor, we are generalizing this intuitive pattern to all random
+    access ranges. It ensures a consistent interface for making <code>mdspan</code> regardless of whether the underlying
+    storage is a raw
+    array, a standard container, or a sophisticated range-based view:
+  </p>
+  <pre>    int arr1[]  = {1, 2, 3, 4};
+    auto ms1  = arr1 | ranges::to&lt;mdspan&gt;(2, 2); // ok before this proposal
+    array arr2 = {1, 2, 3, 4};
+    auto ms2  = arr2 | ranges::to&lt;mdspan&gt;(2, 2); // <span style="color:#00A000;font-weight:bold">ok after this proposal</span></pre>
+  <p>The <code>from_range</code> tag serves as an explicit <i>opt-in</i>,
+    signaling that user intends to use the range as the bottom layer of the <code>mdspan</code> rather than the raw
+    pointer, which improves the usability of complex views such as:</p>
+  <p>
+  </p>
+  <pre>  vector x_coords = {0, 10, 20};
+  vector y_coords = {0, 5};
+  vector z_coords = {0, 100};
+  auto coord_grid = views::cartesian_product(x_coords, y_coords, z_coords);
+  auto ms1 = mdspan(<span style="color:#00A000;font-weight:bold">from_range</span>, coord_grid, x_coords.size(), y_coords.size(), z_coords.size());
+
+  vector pos_x = {0.0, 1.0, 2.0, 3.0};
+  vector pos_y = {0.0, 0.5, 1.0, 1.5};
+  vector mask = {1, 0, 1, 0};
+  auto ms2 = mdspan(<span style="color:#00A000;font-weight:bold">from_range</span>, views::zip(pos_x, pos_y, mask), 2, 2);</pre>
+  <p>
+    A significant safety advantage of this constructor is that it formalizes bounds validation within the standard.
+    While an implementation of <code>default_accessor</code> or <code>aligned_accessor</code> could technically perform
+    validation, the current standard does not require it.</p>
+  <p>
+    When <code>R</code> models
+    <code>sized_range</code>, it enables <code>mdspan</code> to
+    validate that the total number of elements required by the extents,
+    providing a
+    layer of runtime or even compile-time protection:
+  </p>
+  <pre>  array&lt;int, 5&gt; r{};
+  auto ms1 = mdspan(from_range, r, cw&lt;2&gt;, cw&lt;3&gt;);  // <span style="color:#C80000;font-weight:bold">compile-time error</span>
+  auto ms2 = r | as_mdspan(cw&lt;2&gt;, cw&lt;3&gt;);          // <span style="color:#C80000;font-weight:bold">compile-time error</span></pre>
+  <p>This is because when using <code><i>integral-constant-like</i></code> types for extents, the
+    mapping's <code>required_span_size()</code> becomes a constant expression. If the source range also provides a
+    static
+    size, such as <code>array</code> or <code>span</code> with a static extent, the constructor can trigger a
+    <code>static_assert</code> to catch the overflow at
+    compile-time.
+    For dynamic ranges like <code>vector</code>, this check gracefully drops down to a hardened precondition.
+  </p>
+  <p>
+    Beyond size validation, this constructor provides a unique layer of protection against slicing, which pointer-based
+    constructors cannot catch: when a pointer to a <code>Derived</code> array is passed to an
+    <code>mdspan&lt;Base&gt;</code>, the compiler
+    implicitly converts the <code>Derived*</code> to a <code>Base*</code> at the call site (cf.
+    LWG <a href="https://cplusplus.github.io/LWG/issue4405">4405</a>). This causes internal stride calculations to be
+    incorrect, leading to a dangerous out-of-bounds access:
+  </p>
+  <pre>  struct Base {};
+  struct Derived : Base {};
+  Derived data[4];
+  auto m1 = mdspan&lt;Base, dims&lt;2&gt;&gt;(data, 2, 2);             // accepts but wrong
+</pre>
+  By contrast, <code>from_range_t</code> captures the entire range type. This allows the constructor to see the original
+  <code>Derived</code> type and perform a compile-time check:<p></p>
+  <pre>  auto m2 = mdspan&lt;Base, dims&lt;2&gt;&gt;(from_range, data, 2, 2); // <span style="color:#C80000;font-weight:bold">compile-time error</span>
+</pre>
+  <p></p>
+  <h3>Optimizing for Contiguous Ranges</h3>
+  <p>A potential concern with introducing <code>iterator_accessor</code> is the instantiation bloat caused by creating
+    unique accessor types for every distinct iterator.
+    To address this, we propose that the <code>from_range_t</code> constructor and its associated CTAD prefer
+    <code>default_accessor</code> whenever the source models <code>contiguous_range</code>.
+  </p>
+  <p>To achieve this optimization, the <code>mdspan</code> constructor initializes its
+    data handle using <code>ranges::data(r)</code> rather than <code>ranges::begin(r)</code>, mirroring the behavior of
+    <code>span</code>:
+  </p>
+  <pre>  template&lt;ranges::random_access_range R, class... OtherIndexTypes&gt;
+  constexpr mdspan(from_range_t, R&amp;&amp; r, OtherIndexTypes... exts)
+    : <i>ptr_</i>(
+      <span style="color:#00A000;font-weight:bold">/* Case 1: contiguous_range -&gt; ranges::data(r) */
+      /* Case 2: non-contiguous   -&gt; ranges::begin(r) */</span>
+    ), ...
+
+  template&lt;ranges::random_access_range R, class... Integrals&gt;
+    mdspan(from_range_t, R&amp;&amp;, Integrals...)
+      -&gt; mdspan&lt;/* element_type */,
+                /* extents */,
+                layout_right,
+                <span style="color:#00A000;font-weight:bold">/* Case 1: contiguous_range -&gt; default_accessor */
+                /* Case 2: non-contiguous   -&gt; iterator_accessor */</span>&gt;;</pre>
+  <p>This approach is aligns with the direction of the standard libraries, particularly <a
+      href="../2024/p3349r0.html">P3349</a>, which advocates that
+    libraries are free to treat contiguous iterators as raw pointers to improve efficiency. We we also see this pattern
+    established in <code>views::counted</code>, which returns a <code>span</code> when given
+    a contiguous iterator.</p>
+  <p>By following this precedent, <code>from_range_t</code> allows <code>mdspan</code> to function as a powerful
+    multi-dimensional type eraser similar to <code>span</code>, which provides a consistent interface while still
+    maintaining the high performance and
+    high-level safety, as the constructor has performed the necessary checks:</p>
+  <pre>  void as_1d_span(span&lt;const int&gt;);
+
+  as_1d_span(vector{1, 2, 3, 4});
+  as_1d_span(array {1, 2, 3, 4});
+  as_1d_span(views::single(42) | views::as_const); // this is currently ok
+
+  void as_2d_span(mdspan&lt;const int, dims&lt;2&gt;&gt;);
+
+  as_2d_span( {from_range, vector{1, 2, 3, 4},                  2, 2} );
+  as_2d_span( {from_range, array {1, 2, 3, 4, 5, 6},            2, 3} );
+  as_2d_span( {from_range, views::single(42) | views::as_const, 1, 1} ); // <span style="color:#00A000;font-weight:bold">ok after this proposal</span></pre>
+
+  <h3>Support for Explicit Layout policy</h3>
+  <p>While the proposed <code>from_range_t</code> constructor simplifies the creation of <code>mdspan</code>, it is
+    currently difficult to specify a non-default layout when deal with ranges.</p>
+  <p>
+    This is because the initial set of constructors does not offer a dedicated path for layout customization, which
+    forces users to manually spell out all template parameters of <code>mdspan</code> even if they only wish to change
+    the default layout. Furthermore, having to explicitly specify the iterator type for <code>iterator_accessor</code>
+    is not only
+    intrusive but also verbose and error-prone, as it negates the primary benefits of CTAD.
+  </p>
+  <p>This creates a significant ergonomic barrier: developers cannot easily leverage CTAD to deduce the
+    <code>element_type</code> and
+    <code>extents_type</code> while simultaneously selecting a different layout, such as <code>layout_left</code> or
+    <code>layout_stride</code>. To resolve this, we
+    propose an additional constructor overload and a corresponding deduction guide that allows <code>mdspan</code> to be
+    initialized
+    directly from a pre-configured mapping object:
+  </p>
+  <pre>  template&lt;class R, class MappingType&gt;
+  mdspan(from_range_t, R&amp;&amp;, const MappingType&amp;)
+    -&gt; mdspan&lt;/* element_type */, 
+              typename MappingType::extents_type,
+              typename MappingType::layout_type&gt;,
+              <span style="color:#00A000;font-weight:bold">/* Case 1: contiguous_range -&gt; default_accessor */</span>
+              <span style="color:#00A000;font-weight:bold">/* Case 2: non-contiguous   -&gt; iterator_accessor */</span>&gt;;</pre>
+  <p>This enables users to write expressive and concise code, such as:</p>
+  <pre>  auto ms1 = mdspan(from_range, v,  <span style="color:#00A000;font-weight:bold">layout_stride</span>        ::mapping(extents(8, 8), array{3, 5}));
+  auto ms2 = mdspan(from_range, v,  <span style="color:#00A000;font-weight:bold">layout_left_padded&lt;2&gt;</span>::mapping(extents(6, 6)));
+  auto ms3 = v | as_mdspan(         <span style="color:#00A000;font-weight:bold">layout_left</span>          ::mapping(extents(4, 4)));</pre>
+
+  <p>where the <code>mdspan</code> correctly deduces its element type from the range and its layout from the provided
+    mapping,
+    all while maintaining the safety and optimization benefits of the <code>from_range_t</code> interface.</p>
+  <h3>CTAD for statically sized ranges in the 0-rank case</h3>
+  <p>
+    The current CTAD behavior of mdspan in the 0-rank case is largely a result of the design introduced by
+    <a href="../2022/p2554r0.html">P2554</a>, which
+    deliberately added two deduction paths for <code>mdspan</code>:
+  </p>
+  <pre>  template&lt;class CArray&gt;
+    requires (is_array_v&lt;CArray&gt; &amp;&amp; rank_v&lt;CArray&gt; == 1)
+    mdspan(CArray&amp;)
+      -&gt; mdspan&lt;remove_all_extents_t&lt;CArray&gt;, extents&lt;size_t, extent_v&lt;CArray, 0&gt;&gt;&gt;;
+
+  template&lt;class Pointer&gt;
+    requires (is_pointer_v&lt;remove_reference_t&lt;Pointer&gt;&gt;)
+    mdspan(Pointer&amp;&amp;)
+      -&gt; mdspan&lt;remove_pointer_t&lt;remove_reference_t&lt;Pointer&gt;&gt;, extents&lt;size_t&gt;&gt;;
+</pre>
+
+  <p>As a consequence, constructing <code>mdspan</code> from a raw array preserves the array bound, while constructing
+    it via the pointer produces a rank-0 <code>mdspan</code> with no extents:</p>
+  <pre>  int x[5] = {1, 2, 3, 4, 5};
+  mdspan ms1{      x  }; // <span style="color:00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t, 5&gt;&gt;, ...&gt;</span>
+  mdspan ms2{ auto(x) }; // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t   &gt;&gt;, ...&gt;</span>
+</pre>
+  <p>
+    This proposal applies a similar deduction model to ranges, which is solely based on whether the size of the range is
+    available as a constant
+    expression. If the range size is known at compile time, it is reasonable to reflect that in the type and deduce
+    <code>extents&lt;size_t, ranges::size(r)&gt;</code>;
+    otherwise, the deduction naturally falls back to a rank-0 <code>mdspan</code>:
+  </p>
+  <pre>  int x[5] = {1, 2, 3, 4, 5};
+  mdspan ms1{from_range, x}; // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t, 5&gt;&gt;, ...&gt;</span>
+  
+  vector v{1, 2, 3, 4, 5};
+  mdspan ms2{from_range, v}; // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t   &gt;&gt;, ...&gt;</span>
+  
+  auto s = views::single(42);
+  mdspan ms3{from_range, s}; // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t, 1&gt;&gt;, ...&gt;</span>
+  
+  auto e = views::empty&lt;int&gt;;
+  mdspan ms4{from_range, e}; // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t, 0&gt;&gt;, ...&gt;</span>
+  
+  optional o{42};
+  mdspan ms5{from_range, o}; // <span style="color:#00A000;font-weight:bold">mdspan&lt;int, extents&lt;size_t   &gt;&gt;, ...&gt;</span>
+  
+  o.reset();
+  mdspan ms6{from_range, o}; // <span style="color:red;font-weight:bold">mdspan&lt;int, extents&lt;size_t   &gt;&gt;, ...&gt;, runtime assert</span></pre></pre>
+  <a name="Implementation experience"></a>
+  <h2>Implementation experience</h2>
+  <p>The author implemented <code>iterator_accessor</code> and <code>from_range_t</code> constructor based on
+    libstdc++
+    along with the above example.</p>
+  <p>See <a href="https://godbolt.org/z/6c4zeed6b">godbolt link</a> for details.</p>
+  <a name="Proposed-change"></a>
+  <h2>Proposed change</h2>
+  <p>This wording is relative to <a href="https://eel.is/c++draft">Latest Working Draft</a>.
+  </p>
+  <div>
+    <ol>
+      <li>
+        <p>Modify 21.4.1 17.3.2 <a href="https://wg21.link/version.syn">[version.syn]</a> as indicated:</p>
+        <blockquote>
+          <pre>#define __cpp_lib_mdspan <ins>YYYYMML</ins> // <i>freestanding, also in</i> &lt;mdspan&gt;</pre>
+        </blockquote>
+      </li>
+      <li>
+        <p>Modify 21.4.1 <a href="https://wg21.link/mdspan.syn">[mdspan.syn]</a> as indicated:</p>
+        <blockquote>
+          <pre>// mostly freestanding
+namespace std {
+  […]
+  // <i>[mdspan.accessor.aligned], class template</i> aligned_accessor
+  template&lt;class ElementType, size_t ByteAlignment&gt;
+    class aligned_accessor;
+
+  <ins>// <i>[mdspan.accessor.iter], class template</i> iterator_accessor
+  template&lt;random_access_iterator I&gt;
+    class iterator_accessor;</ins>
+  […]
+}
+</pre>
+        </blockquote>
+      </li>
+      <li>
+        <p>Add [mdspan.accessor.iter] after <a
+            href="https://wg21.link/mdspan.accessor.aligned">[mdspan.accessor.aligned]</a> as indicated:</p>
+        <p><ins>23.? Overview [mdspan.accessor.iter.overview]</ins></p>
+        <blockquote>
+          <pre><ins>namespace std {
+  template&lt;random_access_iterator I&gt;
+  struct iterator_accessor {
+    using offset_policy    = iterator_accessor;
+    using data_handle_type = I;
+    using element_type     = <i>see below</i>;
+    using reference        = iter_reference_t&lt;I&gt;;
+
+    constexpr iterator_accessor() noexcept = default;
+
+    template&lt;class I2&gt;
+      constexpr explicit(<i>see below</i>) iterator_accessor(iterator_accessor&lt;I2&gt;) noexcept;
+    template&lt;class ElementType&gt;
+      constexpr explicit(<i>see below</i>) iterator_accessor(default_accessor&lt;ElementType&gt;) noexcept;
+    template&lt;class ElementType&gt;
+      constexpr operator default_accessor&lt;ElementType&gt;() const noexcept;
+
+    constexpr reference access(data_handle_type p, size_t i) const;
+    constexpr data_handle_type offset(data_handle_type p, size_t i) const;
+  };
+}</ins></pre>
+          <p><ins>-1- <code>iterator_accessor</code> meets the accessor policy requirements.</ins></p>
+          <p><ins>-2- <code>element_type</code> is required to be a complete object type that is neither an abstract
+              class
+              type nor an array type.</ins></p>
+          <p><ins>-3- Each specialization of <code>iterator_accessor</code> is a trivially copyable type that models
+              <code>semiregular</code>.</ins></p>
+          <p><ins>-4- [0, <i>n</i>) is an accessible range for an object <code>p</code> of type
+              <code>data_handle_type</code> and an object of type <code>iterator_accessor</code> if and only if [p,
+              p
+              +
+              <i>n</i>) is a valid range.</ins></p>
+          <p><ins>-5- The member <i>typedef-name</i> <code>element_type</code> is defined as follows:</ins></p>
+          <ol>
+            <il>
+              <p><ins>(5.1) - If <code>I</code>
+                  models
+                  <code>contiguous_iterator</code>, then
+                  <code>remove_reference_t&lt;iter_reference_t&lt;I&gt;&gt;</code>.</ins>
+              </p>
+              <p><ins>(5.2) - Otherwise, if <code>I</code> models
+                  <code><i>constant-iterator</i></code> (<a
+                    href="https://eel.is/c++draft/const.iterators.alias">[const.iterators.alias]</a>), then
+                  <code>const iter_value_t&lt;I&gt;</code>.
+
+                  <il>
+                  </il>
+                </ins></p>
+              <p><ins>(5.3) - Otherwise, <code>element_type</code> denotes <code>iter_value_t&lt;I&gt;</code>.</ins>
+              </p>
+            </il>
+          </ol>
+        </blockquote>
+        <p><ins>23.? Members [mdspan.accessor.iter.members]</ins></p>
+        <blockquote>
+          <pre><ins>template&lt;class I2&gt;
+  constexpr explicit(<i>see below</i>) iterator_accessor(iterator_accessor&lt;I2&gt;) noexcept;</ins></pre>
+          <p><ins>-1- <i>Constraints</i>: Let <code>E2</code> be
+              <code>typename iterator_accessor&lt;I2&gt;::element_type</code>.</ins></p>
+          <ol>
+            <il>
+              <p><ins>(1.1) - <code>is_constructible_v&lt;I, I2&gt;</code> is <code>true</code>.</ins>
+              </p>
+              <p><ins>(1.2) -
+                  <code>I</code> does not satisfy <code>contiguous_iterator</code>, or <code>I2</code> does not
+                  satisfy
+                  <code>contiguous_iterator</code>, or
+                  <code>is_convertible_v&lt;E2(*)[], element_type(*)[]&gt;</code>
+                  is <code>true</code>.
+
+                </ins></p>
+            </il>
+          </ol>
+          <p><ins>-2- <i>Effects</i>: None.</ins></p>
+          <p><ins>-3- <i>Remarks</i>: The expression inside <code>explicit</code> is equivalent to:</ins></p>
+          <pre>  <ins>!is_convertible_v&lt;I2, I&gt;</ins></pre>
+          <pre><ins>template&lt;class OtherElementType&gt;
+  constexpr explicit(<i>see below</i>) iterator_accessor(default_accessor&lt;OtherElementType&gt;) noexcept;</ins></pre>
+          <p><ins>-4- <i>Constraints</i>:</ins></p>
+          <ol>
+            <il>
+              <p><ins>(4.1) - <code>is_constructible_v&lt;I, OtherElementType*&gt;</code> is
+                  <code>true</code>.</ins>
+              </p>
+              <p><ins>(4.2) -
+                  <code>I</code> does not satisfy <code>contiguous_iterator</code> or
+                  <code>is_convertible_v&lt;OtherElementType(*)[], element_type(*)[]&gt;</code>
+                  is <code>true</code>.
+
+                </ins></p>
+            </il>
+          </ol>
+          <p><ins>-5- <i>Effects</i>: None.</ins></p>
+          <p><ins>-6- <i>Remarks</i>: The expression inside <code>explicit</code> is equivalent to:</ins></p>
+          <pre>  <ins>!is_convertible_v&lt;OtherElementType*, I&gt;</ins></pre>
+          <pre><ins>template&lt;class ElementType&gt;
+  constexpr operator default_accessor&lt;ElementType&gt;() const noexcept;</ins></pre>
+          <p><ins>-7- <i>Constraints</i>:</ins></p>
+          <ol>
+            <il>
+              <p><ins>(7.1) - <code>is_convertible_v&lt;I, OtherElementType*&gt;</code> is <code>true</code>.</ins>
+              </p>
+              <p><ins>(7.2) -
+                  <code>I</code> does not satisfy <code>contiguous_iterator</code> or
+                  <code>is_convertible_v&lt;element_type(*)[], OtherElementType(*)[]&gt;</code>
+                  is <code>true</code>.
+
+                </ins></p>
+            </il>
+          </ol>
+          <p><ins>-8- <i>Effects</i>: Equivalent to: <code>return {};</code></ins></p>
+          <pre><ins>constexpr reference access(data_handle_type p, size_t i) const;</ins></pre>
+          <p><ins>-9- <i>Preconditions</i>: <code>i</code> is representable as a value of type
+              <code>iter_difference_t&lt;I&gt;</code>.</ins></p>
+          <p><ins>-10- <i>Effects</i>: Equivalent to:
+              <code>return p[static_cast&lt;iter_difference_t&lt;I&gt;&gt;(i)];</code></ins></p>
+          <pre><ins>constexpr data_handle_type offset(data_handle_type p, size_t i) const;</ins></pre>
+          <p><ins>-11- <i>Preconditions</i>: <code>i</code> is representable as a value of type
+              <code>iter_difference_t&lt;I&gt;</code>.</ins></p>
+          <p><ins>-12- <i>Effects</i>: Equivalent to:
+              <code>return p + static_cast&lt;iter_difference_t&lt;I&gt;&gt;(i);</code></ins>
+          </p>
+        </blockquote>
+      </li>
+      <li>
+        <p>Modify 23.7.3.6.1 <a href="https://wg21.link/mdspan.mdspan.overview">[mdspan.mdspan.overview]</a> as
+          indicated:</p>
+        <blockquote>
+          <pre>namespace std {
+  template&lt;class ElementType, class Extents, class LayoutPolicy = layout_right,
+           class AccessorPolicy = default_accessor&lt;ElementType&gt;&gt;
+  class mdspan {
+  public:
+    […]
+    <ins>template&lt;class R, class... OtherIndexTypes&gt;
+      constexpr mdspan(from_range_t, R&amp;&amp; r, OtherIndexTypes... exts);</ins>
+
+    template&lt;class... OtherIndexTypes&gt;
+      constexpr explicit mdspan(data_handle_type ptr, OtherIndexTypes... exts);
+    […]
+    <ins>template&lt;class R&gt;
+      constexpr mdspan(from_range_t, R&amp;&amp; r, const mapping_type&amp; m);</ins>
+
+    constexpr mdspan(data_handle_type p, const mapping_type&amp; m);
+    […]
+  };
+  […]
+
+  <ins>template&lt;class R&gt;
+    mdspan(from_range_t, R&amp;&amp; r) -&gt; <i>see below</i>; 
+
+  template&lt;class R, class... Integrals&gt;
+    mdspan(from_range_t, R&amp;&amp;, Integrals...) -&gt; <i>see below</i>;</ins>
+
+  template&lt;class ElementType, class... Integrals&gt;
+    requires ((is_convertible_v&lt;Integrals, size_t&gt; &amp;&amp; ...) &amp;&amp; sizeof...(Integrals) &gt; 0)
+    explicit mdspan(ElementType*, Integrals...)
+      -&gt; mdspan&lt;ElementType, extents&lt;size_t, <i>maybe-static-ext</i>&lt;Integrals&gt;...&gt;&gt;;
+
+  […]
+  <ins>template&lt;class R, class MappingType&gt;
+    mdspan(from_range_t, R&amp;&amp;, const MappingType&amp;) -&gt; <i>see below</i>;</ins>
+
+  template&lt;class ElementType, class MappingType&gt;
+    mdspan(ElementType*, const MappingType&amp;)
+      -&gt; mdspan&lt;ElementType, typename MappingType::extents_type,
+                typename MappingType::layout_type&gt;;
+  […]
+}
+</pre>
+        </blockquote>
+      </li>
+      <li>
+        <p>Add [mdspan.deduct] after <a href="https://wg21.link/mdspan.mdspan.overview">[mdspan.mdspan.overview]</a>
+          as
+          indicated:</p>
+        <p><ins>23.? Deduction guides</ins></p>
+        <blockquote>
+          <pre><ins>template&lt;class R&gt;
+  mdspan(from_range_t, R&amp;&amp; r) -&gt; <i>see below</i>;</ins></pre>
+          <p><ins>-1- <i>Constraints</i>: <code>R</code> satisfies <code>ranges::random_access_range</code>.</ins>
+          </p>
+          <p><ins>-2- Let <code>Accessor</code> be
+              <code>iterator_accessor&lt;ranges::iterator_t&lt;R&gt;&gt;</code>, let
+              <code>ElementType</code> be
+              <code>typename Accessor::element_type</code>, and let <code>Extents</code> be
+              <code>extents&lt;size_t, static_cast&lt;size_t&gt;(ranges::size(r))&gt;</code> if <code>R</code>
+              models
+              <code>ranges::sized_range</code>
+              and <code>ranges::size(r)</code> is a constant expression, and
+              <code>extents&lt;size_t&gt;</code> otherwise.</ins></p>
+          <p><ins>-3- <i>Remarks</i>: The deduced type is</ins></p>
+          <ol>
+            <il>
+              <p><ins>(3.1) - <code>mdspan&lt;ElementType, Extents&gt;</code> if <code>R</code> satisfies
+                  <code>ranges::contiguous_range</code>,</ins>
+              </p>
+              <p><ins>(3.2) - <code>mdspan&lt;ElementType, Extents, layout_right, Accessor&gt;</code>
+                  otherwise.</ins></p>
+            </il>
+          </ol>
+          <p></p>
+        </blockquote>
+        <blockquote>
+          <pre><ins>template&lt;class R, class... Integrals&gt;
+  mdspan(from_range_t, R&amp;&amp;, Integrals...) -&gt; <i>see below</i>;</ins></pre>
+          <p><ins>-4- <i>Constraints</i>:</ins>
+          </p>
+          <ol>
+            <il>
+              <p><ins>(4.1) - <code>R</code> satisfies <code>ranges::random_access_range</code></ins>
+              </p>
+              <p><ins>(4.2) - <code>(is_convertible_v&lt;Integrals, size_t&gt; &amp;&amp; ...)</code> is
+                  <code>true</code>, and</ins></p>
+              <p><ins>(4.3) - <code>sizeof...(Integrals) &gt; 0</code> is <code>true</code>.</ins></p>
+            </il>
+          </ol>
+          <p><ins>-5- Let <code>Accessor</code> be
+              <code>iterator_accessor&lt;ranges::iterator_t&lt;R&gt;&gt;</code>, let
+              <code>ElementType</code> be
+              <code>typename Accessor::element_type</code>, and let <code>Extents</code> be
+              <code>extents&lt;size_t, <i>maybe-static-ext</i>&lt;Integrals&gt;...&gt;</code>.</ins></p>
+          <p><ins>-6- <i>Remarks</i>: The deduced type is</ins></p>
+          <ol>
+            <il>
+              <p><ins>(6.1) - <code>mdspan&lt;ElementType, Extents&gt;</code> if <code>R</code> satisfies
+                  <code>ranges::contiguous_range</code>,</ins>
+              </p>
+              <p><ins>(6.2) - <code>mdspan&lt;ElementType, Extents, layout_right, Accessor&gt;</code>
+                  otherwise.</ins></p>
+              <p></p>
+            </il>
+          </ol>
+          <p></p>
+        </blockquote>
+        <blockquote>
+          <pre><ins>template&lt;class R, class MappingType&gt;
+  mdspan(from_range_t, R&amp;&amp;, const MappingType&amp;) -&gt; <i>see below</i>;</ins></pre>
+          <p><ins>-7- <i>Constraints</i>:</ins>
+          </p>
+          <ol>
+            <il>
+              <p><ins>(7.1) - <code>R</code> satisfies <code>ranges::random_access_range</code>,</ins>
+              </p>
+              <p><ins>(7.2) - the <i>qualified-id</i> <code>MappingType::extents_type</code> is valid and denotes a
+                  type, and</ins></p>
+              <p><ins>(7.3) - the <i>qualified-id</i> <code>MappingType::layout_type</code> is valid and denotes a
+                  type.</ins></p>
+            </il>
+          </ol>
+          <p><ins>-8- Let <code>Accessor</code> be
+              <code>iterator_accessor&lt;ranges::iterator_t&lt;R&gt;&gt;</code> and let
+              <code>ElementType</code> be
+              <code>typename Accessor::element_type</code>.</ins></p>
+          <p><ins>-9- <i>Remarks</i>: The deduced type is</ins></p>
+          <ol>
+            <il>
+              <p><ins>(9.1) -
+                  <code>mdspan&lt;ElementType, typename MappingType::extents_type, typename MappingType::layout_type&gt;</code>
+                  if <code>R</code> satisfies
+                  <code>ranges::contiguous_range</code>,</ins>
+              </p>
+              <p><ins>(9.2) -
+                  <code>mdspan&lt;ElementType, typename MappingType::extents_type, typename MappingType::layout_type, Accessor&gt;</code>
+                  otherwise.</ins></p>
+              <p></p>
+            </il>
+          </ol>
+          <p></p>
+        </blockquote>
+      </li>
+      <li>
+        <p>Modify 23.7.3.6.2 <a href="https://wg21.link/mdspan.mdspan.cons">[mdspan.mdspan.cons]</a> as indicated:
+        </p>
+        <blockquote>
+          <pre><ins>template&lt;class R, class... OtherIndexTypes&gt;
+  constexpr mdspan(from_range_t, R&amp;&amp; r, OtherIndexTypes... exts);</ins></pre>
+          <p><ins>-?- Let <code>N</code> be <code>sizeof...(OtherIndexTypes)</code>, let <code>U</code> be
+              <code>remove_reference_t&lt;ranges::range_reference_t&lt;R&gt;&gt;</code>, and let
+              <code>I</code> be <code>U*</code> if <code>R</code> satisfies <code>ranges::contiguous_range</code>,
+              and
+              <code>ranges::iterator_t&lt;R&gt;</code> otherwise.
+            </ins></p>
+          <p><ins>-?- <i>Constraints</i>:</ins>
+          </p>
+          <ol>
+            <il>
+              <p><ins>(?.1) - <code>R</code> satisfies <code>ranges::random_access_range</code>,</ins>
+              </p>
+              <p><ins>(?.2) -
+                  either <code>R</code> satisfies <code>ranges::borrowed_range</code> or
+                  <code>
+                  is_const_v&lt;element_type&gt; &amp;&amp; contiguous_iterator&lt;data_handle_type&gt; 
+                    &amp;&amp; contiguous_iterator&lt;I&gt;</code> is
+                  <code>true</code>,</ins>
+              </p>
+              <p><ins>(?.3) - <code>(is_convertible_v&lt;OtherIndexTypes, index_type&gt; &amp;&amp; ...)</code> is
+                  <code>true</code>,</ins>
+              </p>
+              <p><ins>(?.4) -
+                  <code>(is_nothrow_constructible&lt;index_type, OtherIndexTypes&gt; &amp;&amp; ...)</code>
+                  is
+                  <code>true</code>,</ins>
+              </p>
+              <p><ins>(?.5) - <code>N == rank() || N == rank_dynamic() </code> is <code>true</code>,</ins>
+              </p>
+              <p><ins>(?.6) -
+                  <code>is_constructible_v&lt;data_handle_type, I&gt;</code>
+                  is
+                  <code>true</code>,
+                </ins></p>
+              <p><ins>(?.7) - <code>is_constructible_v&lt;mapping_type, extents_type&gt;</code> is
+                  <code>true</code>,
+                </ins>
+              </p>
+              <p><ins>(?.8) - <code>is_default_constructible_v&lt;accessor_type&gt;</code> is
+                  <code>true</code>, and</ins>
+              </p>
+              <p><ins>(?.9) -
+                  <code>contiguous_iterator&lt;data_handle_type&gt; &amp;&amp; 
+                   contiguous_iterator&lt;I&gt; &amp;&amp; !is_convertible_v&lt;U(*)[], element_type(*)[]&gt;</code>
+                  is
+                  <code>false</code>.
+                </ins></p>
+            </il>
+          </ol>
+          <p><ins>-?- <i>Mandates</i>: If
+              <code>R</code> models <code>ranges::sized_range</code>,
+              <code>ranges::size(r)</code> is a constant expression, and
+              <code><i>map_</i>.required_span_size()</code>
+              is a
+              constant expression,
+              <code>ranges::size(r)</code> ≥ <code><i>map_</i>.required_span_size()</code> for
+              the value
+              of <i><code>map_</code></i> after the invocation of
+              this constructor.</ins>
+          </p>
+          <p><ins>-?- <i>Preconditions</i>:</ins></p>
+          <ol>
+            <il>
+              <p><ins>(?.1) - <code>R</code> models <code>ranges::random_access_range</code>,</ins></p>
+            </il>
+            <il>
+              <p><ins>(?.2) - If <code>is_const_v&lt;element_type&gt; &amp;&amp; contiguous_iterator&lt;data_handle_type&gt; 
+                    &amp;&amp; contiguous_iterator&lt;I&gt;</code> is
+                  <code>false</code>, <code>R</code> models <code>ranges::borrowed_range</code>.</ins></p>
+            </il>
+            <p><ins>(?.3) - [0, <code><i>map_</i>.required_span_size()</code>) is an accessible range of
+                <i><code>ptr_</code></i> and <i><code>acc_</code></i> for values of <i><code>ptr_</code></i>,
+                <i><code>map_</code></i>, and
+                <i><code>acc_</code></i> after the invocation of this
+                constructor.</ins></p>
+
+          </ol>
+          <p><ins>-?- <i>Hardened preconditions</i>: If <code>R</code> models <code>ranges::sized_range</code>,
+              <code>ranges::size(r)</code> ≥
+              <code><i>map_</i>.required_span_size()</code> for the
+              value
+              of <i><code>map_</code></i> after the invocation of
+              this
+              constructor.</ins></p>
+          <p></p>
+          <p><ins>-?- <i>Effects</i>:</ins></p>
+          <ol>
+            <il>
+              <p><ins>(?.1) - Direct-non-list-initializes <code><i>ptr_</i></code> with
+                  <code>ranges::data(r)</code> if <code>R</code>
+                  models <code>ranges::contiguous_range</code>, and <code>ranges::begin(r)</code> otherwise.
+                  ,</ins>
+              </p>
+              <p><ins>(?.2) - direct-non-list-initializes <i><code>map_</code></i>
+                  with <code>extents_type(static_cast&lt;index_type&gt;(std::move(exts))...)</code>, and</ins>
+              </p>
+              <p><ins>(?.3) - value-initializes <i><code>acc_</code></i>.</ins></p>
+            </il>
+          </ol>
+          […]
+
+          <pre><ins>template&lt;class R&gt;
+  constexpr mdspan(from_range_t, R&amp;&amp; r, const mapping_type&amp; m);</ins></pre>
+          <p><ins>-?- Let <code>U</code> be
+              <code>remove_reference_t&lt;ranges::range_reference_t&lt;R&gt;&gt;</code> and let
+              <code>I</code> be <code>U*</code> if <code>R</code> satisfies <code>ranges::contiguous_range</code>,
+              and
+              <code>ranges::iterator_t&lt;R&gt;</code> otherwise.
+            </ins></p>
+          <p><ins>-?- <i>Constraints</i>:</ins>
+          </p>
+          <ol>
+            <il>
+              <p><ins>(?.1) - <code>R</code> satisfies <code>ranges::random_access_range</code>,</ins>
+              </p>
+              <p><ins>(?.2) -
+                  either <code>R</code> satisfies <code>ranges::borrowed_range</code> or
+                  <code>
+                  is_const_v&lt;element_type&gt; &amp;&amp; contiguous_iterator&lt;data_handle_type&gt; 
+                    &amp;&amp; contiguous_iterator&lt;I&gt;</code> is
+                  <code>true</code>,</ins>
+              </p>
+              <p><ins>(?.3) -
+                  <code>is_constructible_v&lt;data_handle_type, I&gt;</code>
+                  is
+                  <code>true</code>,
+                </ins></p>
+              <p><ins>(?.4) - <code>is_default_constructible_v&lt;accessor_type&gt;</code> is
+                  <code>true</code>, and</ins>
+              </p>
+              <p><ins>(?.5) -
+                  <code>contiguous_iterator&lt;data_handle_type&gt; &amp;&amp; 
+                   contiguous_iterator&lt;I&gt; &amp;&amp; !is_convertible_v&lt;U(*)[], element_type(*)[]&gt;</code>
+                  is
+                  <code>false</code>.
+                </ins></p>
+            </il>
+          </ol>
+          <p><ins>-?- <i>Mandates</i>: If
+              <code>R</code> models <code>ranges::sized_range</code>,
+              <code>ranges::size(r)</code> is a constant expression, and <code>m.required_span_size()</code>
+              is a
+              constant expression,
+              <code>ranges::size(r)</code> ≥ <code>m.required_span_size()</code>.</ins>
+          </p>
+          <p><ins>-?- <i>Preconditions</i>:</ins></p>
+          <ol>
+            <il>
+              <p><ins>(?.1) - <code>R</code> models <code>ranges::random_access_range</code>,</ins></p>
+            </il>
+            <il>
+              <p><ins>(?.2) - If <code>is_const_v&lt;element_type&gt; &amp;&amp; contiguous_iterator&lt;data_handle_type&gt; 
+                    &amp;&amp; contiguous_iterator&lt;I&gt;</code> is
+                  <code>false</code>, <code>R</code> models <code>ranges::borrowed_range</code>.</ins></p>
+            </il>
+            <p><ins>(?.3) - [0, <code>m.required_span_size()</code>) is an accessible range of
+                <i><code>ptr_</code></i> and <i><code>acc_</code></i> for values of <i><code>ptr_</code></i>
+                and
+                <i><code>acc_</code></i> after the invocation of this
+                constructor.</ins></p>
+
+          </ol>
+          <p><ins>-?- <i>Hardened preconditions</i>: If <code>R</code> models <code>ranges::sized_range</code>,
+              <code>ranges::size(r)</code> ≥
+              <code>m.required_span_size()</code>.</ins></p>
+          <p></p>
+          <p><ins>-?- <i>Effects</i>:</ins></p>
+          <ol>
+            <il>
+              <p><ins>(?.1) - Direct-non-list-initializes <code><i>ptr_</i></code> with
+                  <code>ranges::data(r)</code> if <code>R</code>
+                  models <code>ranges::contiguous_range</code>, and <code>ranges::begin(r)</code> otherwise.
+                  ,</ins>
+              </p>
+              <p><ins>(?.2) - direct-non-list-initializes <i><code>map_</code></i>
+                  with <code>m</code>, and</ins>
+              </p>
+              <p><ins>(?.3) - value-initializes <i><code>acc_</code></i>.</ins></p>
+            </il>
+          </ol>
+        </blockquote>
+      </li>
+    </ol>
+    <a name="Acknowledgements"></a>
+    <h2>Acknowledgements</h2>
+    <p>The author thanks Arthur O'Dwyer, Tomasz Kamiński, and Mark Hoemmen for their valuable feedback and insights,
+      as
+      always.</p>
+  </div>
+  <script defer="" src="./A range facility for mdspan_files/v8c78df7c7c0f484497ecbca7046644da1771523124516"
+    integrity="sha512-8DS7rgIrAmghBFwoOTujcf6D9rXvH8xm8JQ1Ja01h9QX8EzXldiszufYa4IFfKdLUKTTrnSFXLDkUEOTrZQ8Qg=="
+    data-cf-beacon="{&quot;version&quot;:&quot;2024.11.0&quot;,&quot;token&quot;:&quot;f4cc48aef47249ed8b0b0af3e64f93f3&quot;,&quot;r&quot;:1,&quot;server_timing&quot;:{&quot;name&quot;:{&quot;cfCacheStatus&quot;:true,&quot;cfEdge&quot;:true,&quot;cfExtPri&quot;:true,&quot;cfL4&quot;:true,&quot;cfOrigin&quot;:true,&quot;cfSpeedBrain&quot;:true},&quot;location_startswith&quot;:null}}"
+    crossorigin="anonymous"></script>
+</body>
+
+</html>

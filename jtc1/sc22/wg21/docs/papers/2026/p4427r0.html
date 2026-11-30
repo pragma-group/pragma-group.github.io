@@ -1,0 +1,302 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
+        "http://www.w3.org/TR/html4/loose.dtd">
+<html>
+<head>
+	<title>Configurable contracts for virtual functions</title>
+
+	<style>
+	p {text-align:justify}
+	li {text-align:justify}
+	blockquote.note
+	{
+		background-color:#E0E0E0;
+		padding-left: 15px;
+		padding-right: 15px;
+		padding-top: 1px;
+		padding-bottom: 1px;
+	}
+	ins {color:#00A000}
+	del {color:#A00000}
+	</style>
+</head>
+<body>
+<address align=right>
+Document number: P4427R0<br/>
+Audience: EWG<br/>
+<br/>
+<br/>
+<a href="mailto:ville.voutilainen@gmail.com">Ville Voutilainen</a><br/>
+2026-10-23<br/>
+</address>
+<hr/>
+<h1 align=center>Configurable contracts for virtual functions</h1>
+
+<h2>Abstract</h2>
+
+<p>This paper supplies a design and implementation exploration
+  for configurable contracts on virtual functions.
+</p>
+<p>During the development of C++26 contracts, there was a long debate
+  on whether contracts on virtual functions should follow a
+  Design-by-Contract (DbC) model, in which an overriding function inherits
+  the contract of the function it overrides and may only weaken its
+  preconditions and strengthen its postconditions, or the model that is
+  now adopted into the C++29 working draft (<a href="https://wg21.link/p3097">P3097</a>).
+</p>
+<p>Arguments and examples have been presented for why the DbC model is
+  unsuitable for some users, and for why the other model is. Contracts on
+  virtual functions were removed from C++26 over these concerns. P3097
+  brought them back into the C++29 working draft with the same model,
+  without addressing the concerns that caused their removal. Neither model
+  satisfies everybody.</p>
+<p>This paper, and the prototype implementation backing it, takes a
+  different approach. The <a href="https://wg21.link/p4324">P4324</a> model already makes aspects of
+  contract checking configurable through control objects; this paper makes
+  the inheritance of contracts configurable in the same way, and lets the
+  control object decide. Users then aren't stuck with one model that some
+  of them will find unsuitable. Had P3097 addressed the concerns that led
+  to virtual-function contracts being removed from C++26, this paper
+  wouldn't be needed. Instead, it accepts that some audiences have taken
+  the P3097 model as far as the C++29 working draft, and tries to remedy
+  the situation by making the inheritance semantics configurable through
+  a control object.</p>
+
+<h2>Background: control objects</h2>
+
+<p>In P4324, every contract assertion has a control object: a
+  <code>constexpr</code> object whose type answers compile-time queries
+  about the assertion, such as whether it is ignored, and whose function
+  call operator handles its evaluation and any violation. A contract names
+  its control object in angle brackets, as in
+  <code>pre&lt;ctrl&gt;(x &gt; 0)</code>. Every query is a static
+  <code>constexpr</code> member function taking a
+  <code>std::contracts::assertion_static_info</code>, and an absent
+  query has a default.</p>
+
+<h2>The approach</h2>
+
+<p>Two mechanisms are proposed. Together, they can express the
+  C++29-adopted model, wholesale inheritance of a base's contract, and the
+  DbC model, and they can be chosen per contract.</p>
+
+<h3>1. Automatic inheritance: <code>inherited()</code></h3>
+
+<p>A control object type may declare the query</p>
+<blockquote><pre><code>static constexpr bool inherited(std::contracts::assertion_static_info);
+</code></pre></blockquote>
+<p>If a virtual function's contract has a control object for which
+  <code>inherited()</code> returns <code>true</code>, an overriding function
+  that declares no contract of its own behaves as if it had declared that
+  same contract, with the same control object. If the query is absent, it
+  returns <code>false</code>: the override gets no contract, as in the
+  C++29-adopted model. The details:</p>
+<ul>
+  <li><b>Per side.</b> A contract can be checked on the client (caller)
+    side, against the function a call names, and on the definition side,
+    in the function that is actually called. The query is asked separately
+    for each side (<code>info.side()</code>), so a control object can
+    choose inheritance on only one of them.</li>
+  <li><b>An override's own contract wins.</b> An override that declares a
+    contract of its own never inherits.</li>
+  <li><b>Whole sets.</b> Inheritance applies to a base function's
+    preconditions as a set, and to its postconditions as a set. If the
+    control objects in one set disagree about <code>inherited()</code> for
+    a side, the program is ill-formed. The proposal is flexible about
+    that: it has been suggested that, rather than being ill-formed, a set
+    whose control objects disagree should be combined, and this paper is
+    open to that.</li>
+  <li><b>Multiple bases.</b> If two different direct bases each offer an
+    inheritable contract for the same override, the program is ill-formed,
+    rather than one of them being picked silently.</li>
+  <li><b>Transitive.</b> A contract inherited by an override can in turn
+    be inherited by that override's overriders.</li>
+  <li><b>Covariant return types.</b> When an override's return type is
+    covariant (<code>Derived*</code> where the base function returns
+    <code>Base*</code>), an inherited postcondition sees the override's
+    result converted to the base function's return type, as a call
+    through the base function sees it: adjusted to the base subobject,
+    with a null pointer staying null. The same holds for a reference
+    return, and for <code>base_contract&lt;Base&gt;()</code> in a
+    postcondition.</li>
+</ul>
+
+<h3>2. Explicit composition: <code>base_contract&lt;Base&gt;()</code></h3>
+
+<p>An override's own contract can refer to the corresponding contract of a
+  named base class with <code>std::contracts::base_contract&lt;Base&gt;()</code>,
+  combined with ordinary operators. This is what expresses DbC
+  subcontracting: a weaker precondition is
+  <code>base_contract&lt;Base&gt;() || extra</code>, and a stronger
+  postcondition is <code>base_contract&lt;Base&gt;() &amp;&amp; extra</code>.
+  The rules:</p>
+<ul>
+  <li><code>Base</code> must be an accessible, unambiguous base class whose
+    function is overridden by the function the contract is on.</li>
+  <li><code>base_contract</code> may only be used in a precondition or
+    postcondition of a virtual function override; in a precondition it
+    stands for the base function's preconditions, in a postcondition for
+    its postconditions.</li>
+  <li>If the base function has no contract of that kind, the reference is
+    <code>true</code>, so a composed expression doesn't require every
+    ancestor to declare one.</li>
+  <li>It is independent of <code>inherited()</code>: it is always an
+    explicit reference written by the author of the override.</li>
+</ul>
+
+<h3>Expressing the models</h3>
+<ul>
+  <li><b>The C++29-adopted model:</b> a control object without
+    <code>inherited()</code>, and overrides that don't use
+    <code>base_contract</code>. This is the default.</li>
+  <li><b>Wholesale inheritance:</b> a control object whose
+    <code>inherited()</code> returns <code>true</code>.</li>
+  <li><b>Design by Contract:</b> overrides that weaken preconditions with
+    <code>base_contract&lt;Base&gt;() || ...</code> and strengthen
+    postconditions with <code>base_contract&lt;Base&gt;() &amp;&amp; ...</code>.</li>
+</ul>
+
+<h2>Examples</h2>
+
+<p>The examples use a control object that reports violations and continues
+  instead of terminating:</p>
+<blockquote><pre><code>namespace sc = std::contracts;
+
+template &lt;bool Inherit&gt;
+struct report {
+  const char* what;
+  static constexpr bool is_ignored(sc::assertion_static_info) { return false; }
+  static constexpr bool constify(sc::assertion_static_info) { return false; }
+  static constexpr bool assumable(sc::assertion_static_info) { return false; }
+  static constexpr bool inherited(sc::assertion_static_info) { return Inherit; }
+  void operator()(const sc::assertion_context&amp; ctx) const
+  { if (!ctx.check()) std::cerr &lt;&lt; "  violated: " &lt;&lt; what &lt;&lt; '\n'; }
+};
+</code></pre></blockquote>
+
+<h3>Inherited and not inherited</h3>
+<blockquote><pre><code>inline constexpr report&lt;false&gt; not_inherited{"Shape::rotate's precondition"};
+inline constexpr report&lt;true&gt;  inherited{"Shape::scale's precondition"};
+
+struct Shape {
+  virtual void scale(double f) pre&lt;inherited&gt;(f &gt; 0) {}
+  virtual void rotate(double deg) pre&lt;not_inherited&gt;(deg &gt;= 0 &amp;&amp; deg &lt; 360) {}
+  virtual ~Shape() = default;
+};
+
+struct Circle : Shape {
+  void scale(double) override { }   // inherits f &gt; 0
+  void rotate(double) override { }  // inherits nothing
+};
+
+Circle c;
+Shape&amp; s = c;
+c.scale(-1);   // violation: Circle::scale has inherited f &gt; 0
+c.rotate(-1);  // no check: Circle::rotate has no contract
+s.rotate(-1);  // violation, checked by the caller: the call names Shape::rotate
+</code></pre></blockquote>
+
+<h3>Inherited on one side only</h3>
+<blockquote><pre><code>struct client_only {
+  // is_ignored, constify, assumable and operator() as above
+  static constexpr bool inherited(sc::assertion_static_info info)
+  { return info.side() == sc::assertion_check_side::client; }
+};
+inline constexpr client_only client_only_v{};
+
+struct Base {
+  virtual int f(int x) pre&lt;client_only_v&gt;(x &gt;= 0) { return x; }
+  virtual ~Base() = default;
+};
+struct Derived : Base {
+  int f(int x) override { return 2 * x; }
+};
+
+Derived d;
+d.f(-1);   // one violation, reported by the caller; Derived::f itself checks nothing
+</code></pre></blockquote>
+
+<h3>Design by Contract</h3>
+<blockquote><pre><code>class Reader {
+  int limit = 100;   // private: the base's contract can still use it
+public:
+  virtual int read(const int n) pre&lt;pre_v&gt;(n &gt; 0 &amp;&amp; n &lt;= limit)
+                                post&lt;post_v&gt;(r: r &gt;= 0 &amp;&amp; r &lt;= n)
+  { return n; }
+  virtual ~Reader() = default;
+};
+
+struct EvenReader : Reader {
+  int read(const int n) override
+    pre&lt;pre_v&gt;(sc::base_contract&lt;Reader&gt;() || n == 0)            // weaker: also accepts 0
+    post&lt;post_v&gt;(r: sc::base_contract&lt;Reader&gt;() &amp;&amp; r % 2 == 0)  // stronger: r is also even
+  { return n &amp; ~1; }
+};
+
+EvenReader e;
+e.read(0);     // OK: the weakened precondition accepts 0
+e.read(1000);  // violation: neither the base's precondition nor n == 0 holds
+</code></pre></blockquote>
+<p>Note that <code>EvenReader</code>'s contract refers to
+  <code>Reader</code>'s, which uses the private member <code>limit</code>.
+  That works because the base's contract is evaluated with the base's own
+  access, as described below.</p>
+
+<h2>Implementation approach</h2>
+
+<p>The implementation never copies the base's contract condition into the
+  derived class. A base's condition may use members private to the base,
+  to which the derived class has no access, and shouldn't need any.
+  Instead:</p>
+<ul>
+  <li>Each contract's predicate is outlined into its own function, built
+    once with the access rights of the class that declared it, and
+    cached.</li>
+  <li>An inherited contract is a new contract specifier attached to the
+    override, whose condition is a call to the base's predicate function
+    through a <code>this</code>-adjusting conversion to the base. It is a
+    call, not a copy. <code>base_contract&lt;Base&gt;()</code> is replaced
+    by the same kind of call, one per contract of the matching kind.</li>
+  <li>Because the inherited contract belongs to the override, it is
+    evaluated, and any violation is reported, in the override's own
+    context: the reported side is the actual one.</li>
+  <li>Resolving the base path has to wait until the class is complete, so
+    it is deferred to when the function is genericized.</li>
+  <li>A client-side check is made in a wrapper around the call, against
+    the contract of the function the call names; the wrapper still makes a
+    genuine virtual call, so the final overrider runs and checks its own
+    definition-side contract.</li>
+</ul>
+<p>Only P4324 contracts, which always have a control object, are allowed on
+  virtual functions in the implementation; plain C++26 contracts on virtual
+  functions remain ill-formed.</p>
+
+<h2>Implementation experience</h2>
+
+<p>The design is implemented in a GCC branch: P4324 contracts on virtual
+  functions, <code>inherited()</code>, and
+  <code>base_contract&lt;Base&gt;()</code>, with tests covering one-side and
+  both-side inheritance, an override's own contract taking precedence,
+  disagreement within a set, ambiguity across bases, transitive inheritance,
+  postconditions, covariant return types, private members, side reporting,
+  and DbC weakening and strengthening chains across three levels.</p>
+
+<p>The examples above are runnable on Compiler Explorer with the
+  "x86-64 gcc (P4324 contracts, and profiles)" compiler, using
+  <code>-fcontract-control-objects</code>:</p>
+<ul>
+  <li>Inherited and not inherited:
+    <a href="https://godbolt.org/z/GGdsP5cq5">https://godbolt.org/z/GGdsP5cq5</a></li>
+  <li>Inherited on one side only:
+    <a href="https://godbolt.org/z/6T3vczfdd">https://godbolt.org/z/6T3vczfdd</a></li>
+  <li>Design by Contract with <code>base_contract</code>:
+    <a href="https://godbolt.org/z/fTcsrefbT">https://godbolt.org/z/fTcsrefbT</a></li>
+</ul>
+<p>When a contract is checked on both sides, the examples report its
+  violation twice, once by the caller and once in the definition.</p>
+
+<h2>Wording</h2>
+
+<p>To be supplied.</p>
+
+</body>
+</html>

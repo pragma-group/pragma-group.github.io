@@ -1,0 +1,930 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"
+        "http://www.w3.org/TR/html4/loose.dtd">
+<html>
+<head>
+	<title>Structural classes: a bugfix for reflection</title>
+
+	<style>
+	p {text-align:justify}
+	li {text-align:justify}
+	blockquote.note
+	{
+		background-color:#E0E0E0;
+		padding-left: 15px;
+		padding-right: 15px;
+		padding-top: 1px;
+		padding-bottom: 1px;
+	}
+	blockquote.std
+	{
+		border-left: 3px solid #A0A0A0;
+		padding-left: 15px;
+	}
+	table.tony
+	{
+		border-collapse: collapse;
+	}
+	table.tony th, table.tony td
+	{
+		border: 1px solid #A0A0A0;
+		padding: 4px 10px;
+		vertical-align: top;
+		text-align: left;
+	}
+	table.tony pre
+	{
+		font-size: 90%;
+		margin: 0;
+	}
+	ins {color:#00A000}
+	del {color:#A00000}
+	</style>
+</head>
+<body>
+<address align=right>
+Document number: P4414R0<br/>
+Audience: EWG, LEWG<br/>
+<br/>
+<br/>
+<a href="mailto:ville.voutilainen@gmail.com">Ville Voutilainen</a><br/>
+2026-10-21<br/>
+</address>
+<hr/>
+<h1 align=center>Structural classes: a bugfix for reflection</h1>
+
+<h2>Abstract</h2>
+
+<p>This proposal allows encapsulated types, including
+  <code>string_view</code> and <code>span</code>, to be used with
+  <code>define_static_array</code>, and to be conveyed from compile-time code
+  to run-time code.</p>
+
+<p>The current compile-time/run-time bridge of reflection requires using raw pointers and separate lengths for object graphs, or any
+  nested arrays. C++ programmers shouldn't have to use such low-level
+  facilities for that purpose. This proposal aims to fix that problem,
+  allowing the use of better abstractions for that purpose.</p>
+
+<p>This paper proposes a new class-property-specifier,
+  <code>structural</code>, used the same way as <code>final</code>:</p>
+
+<blockquote><pre>
+class Widget structural {
+    int id;
+    std::string_view name;
+public:
+    constexpr Widget(int i, std::string_view n) : id(i), name(n) {}
+    constexpr int get_id() const { return id; }
+    constexpr std::string_view get_name() const { return name; }
+};
+</pre></blockquote>
+
+<p>A class marked <code>structural</code> is a structural type even if it
+  has private or protected bases or non-static data members, provided that
+  everything else the current rules require still holds. That is, the class
+  is a literal type, no member is <code>mutable</code>, and the type of every
+  base and non-static data member is itself structural. This paper also proposes
+  marking <code>std::span</code> and <code>std::basic_string_view</code>
+  structural, and changing <code>std::define_static_string</code> to return a
+  <code>std::basic_string_view</code> instead of a pointer, the same way
+  <code>std::define_static_array</code> already returns a
+  <code>std::span</code>.</p>
+
+<p>Together, these changes fix the most visible remaining problem with
+  C++26 Reflection: you can't use <code>std::define_static_array</code> to
+  convey a compile-time-computed array of encapsulated class objects to run
+  time, nor an array of objects that contain <code>string_view</code>s or
+  <code>span</code>s. The proposal is deliberately small. It is not intended
+  to solve every problem with constant template parameters of class type.
+  <a href="https://wg21.link/p4340r0">P4340R0</a> provides more
+  functionality at the cost of being less straightforward. It's not much more
+  complicated to use its proposed default form, but that's still considered
+  too elaborate for the simple cases, by the author of this paper. The two
+  are compatible.</p>
+
+<h2>The problem</h2>
+
+<p>Since C++20, a class type can be the type of a constant template
+  parameter if it is a <em>structural type</em> ([temp.param]/12). For a
+  class, that means all of its bases and non-static data members must be
+  public and non-mutable, and their types must be structural too,
+  recursively.</p>
+
+<p>C++26 Reflection builds on the same notion. <code>std::meta::reflect_constant</code>,
+  <code>std::meta::reflect_constant_array</code>,
+  <code>std::define_static_object</code> and
+  <code>std::define_static_array</code> all require structural types. That
+  is what allows a value computed during constant evaluation to be promoted
+  to an object with static storage duration, which run-time code can then
+  read.</p>
+
+<p>The public-only requirement is a poor fit for arguably idiomatic C++
+  code, for one major reason, and two more detailed reasons. The major reason
+  is that <b>Reflection Should Not Require De-encapsulation</b>. The two more
+  detailed reasons are:</p>
+
+<ol>
+<li>Arguably idiomatic classes keep their data private and offer constructors and
+  getters. Such a class can't be put into an array with
+  <code>define_static_array</code> today, however simple its members are,
+  unless every member is made public.</li>
+<li>Even a class with only public members is shut out if any of those
+  members is a <code>std::string_view</code> or a <code>std::span</code>.
+  Both are, conceptually, a pointer and a length, which are perfectly
+  structural, but the members are private. Those are exactly the
+  vocabulary types that reflection-generated data is made of. Names come
+  back from <code>std::define_static_string</code>, and nested sequences come
+  back from <code>std::define_static_array</code>, which already returns a
+  <code>span</code>.</li>
+</ol>
+
+<p>Consider a program that reflects over the classes in a namespace and
+  builds, at compile time, a graph that it walks at run time. This is a real use case, from someone writing a reflection-based
+  code generator intended to generate wrappers for types in whichever
+  program. The
+  full example is at <a href="https://godbolt.org/z/cfhsjhr71">https://godbolt.org/z/cfhsjhr71</a>;
+  here is its core:</p>
+
+<blockquote><pre>
+class FunctionParameterData <b>structural</b> {
+    std::string_view param_type;
+public:
+    constexpr FunctionParameterData(std::string_view pt) : param_type(pt) {}
+    std::string_view get_param_type() const { return param_type; }
+};
+
+class MemberFunctionData <b>structural</b> {
+    std::string_view name;
+    std::string_view return_type;
+    std::span&lt;const FunctionParameterData&gt; params;
+public:
+    constexpr MemberFunctionData(std::string_view n, std::string_view ret,
+                                 std::span&lt;const FunctionParameterData&gt; parms)
+      : name(n), return_type(ret), params(parms) {}
+    // getters ...
+};
+
+class ClassData <b>structural</b> {
+    std::string_view name;
+    std::span&lt;const MemberFunctionData&gt; members;
+public:
+    // constructor and getters ...
+};
+
+consteval std::span&lt;const FunctionParameterData&gt; get_params(std::meta::info fun) {
+    std::vector&lt;FunctionParameterData&gt; ret;
+    for (auto x : std::meta::parameters_of(fun))
+        ret.push_back(FunctionParameterData(
+            std::define_static_string(std::meta::display_string_of(type_of(x)))));
+    return std::define_static_array(ret);
+}
+
+// get_members() and get_classes() follow the same pattern ...
+
+int main() {
+    constexpr std::span data = get_classes();
+    for (auto&amp;&amp; x : data) {
+        std::cout &lt;&lt; "Found class with name " &lt;&lt; x.get_name() &lt;&lt; '\n';
+        for (auto&amp;&amp; mem : x.get_members()) {
+            std::cout &lt;&lt; "member " &lt;&lt; mem.get_name() &lt;&lt; '\n';
+            for (auto&amp;&amp; param : mem.get_params())
+                std::cout &lt;&lt; "param " &lt;&lt; param.get_param_type() &lt;&lt; '\n';
+        }
+    }
+}
+</pre></blockquote>
+
+<p>This is how a C++ programmer would naturally write it: three
+  encapsulated classes, each holding <code>string_view</code>s and a
+  <code>span</code> of the next level down. With the proposed changes, it
+  compiles and prints the expected graph. Without the <code>structural</code>
+  marking, the first <code>define_static_array</code> is rejected:</p>
+
+<blockquote><pre>
+error: 'reflect_constant_array' argument with 'std::ranges::range_value_t&lt;std::vector&lt;FunctionParameterData&gt; &gt;'
+       {aka 'FunctionParameterData'} which is not a structural type
+note: 'FunctionParameterData::param_type' is not public
+</pre></blockquote>
+
+<p>Making the data public doesn't help, because the members are
+  <code>string_view</code>s and <code>span</code>s, which aren't structural
+  either. With the C++26 rules, the user has to replace each
+  <code>string_view</code> with a raw <code>const char*</code> and each
+  <code>span</code> with a pointer and a separate length. They then have to
+  make every member public, and rebuild the views by hand at run time. Every
+  level of the data structure adds the same chore.</p>
+
+<p>The two promotion functions are also inconsistent with each other.
+  <code>std::define_static_array</code> returns a <code>span</code>, which
+  knows its length. <code>std::define_static_string</code> returns a bare
+  <code>const CharT*</code>. The length is known at the point of the call,
+  but it is thrown away, and every caller has to recover it from the
+  terminator. The example above does exactly that: each
+  <code>define_static_string</code> result is immediately turned back into a
+  <code>string_view</code> by a constructor that scans for the terminator.
+  Once <code>string_view</code> is structural, it is the natural result type:
+  it's what users store, it can be a constant template argument directly, and
+  it matches <code>define_static_array</code>.</p>
+
+<h3>Before and after</h3>
+
+<p>The table below shows a three-level nested structure (a class, its member
+  functions, and their parameters) built at compile time and walked at run
+  time, for this class:</p>
+
+<blockquote><pre>
+struct Widget { void resize(int w, int h); int area() const; };
+constexpr auto ctx = std::meta::access_context::unprivileged();
+using namespace std::meta;
+</pre></blockquote>
+
+<p>Both versions print the same output. On the left is what C++26 requires
+  today: every member public, each <code>string_view</code> replaced by a
+  <code>const char*</code>, and each <code>span</code> replaced by a pointer
+  and a separate count. Run-time code then rebuilds every span by hand. On
+  the right is the same program with this proposal: encapsulated classes that
+  hold <code>string_view</code>s and <code>span</code>s directly. Without the
+  <code>structural</code> marking, the right-hand version is rejected with the
+  error shown above.</p>
+
+<table class="tony">
+<tr><th>C++26 today</th><th>With this proposal</th></tr>
+<tr>
+<td><pre>
+struct ParamData {                  // every member public
+  const char* type;                 // not std::string_view
+};
+struct FunctionData {
+  const char* name;
+  const ParamData* params;          // not std::span
+  std::size_t param_count;
+};
+struct ClassData {
+  const char* name;
+  const FunctionData* functions;
+  std::size_t function_count;
+};
+
+consteval ClassData make_class(std::meta::info cls) {
+  std::vector&lt;FunctionData&gt; fns;
+  for (auto f : members_of(cls, ctx))
+    if (is_function(f) &amp;&amp; has_identifier(f)) {
+      std::vector&lt;ParamData&gt; ps;
+      for (auto p : parameters_of(f))
+        ps.push_back({std::define_static_string(
+                        display_string_of(type_of(p)))});
+      auto sp = std::define_static_array(ps);
+      fns.push_back({std::define_static_string(identifier_of(f)),
+                     sp.data(), sp.size()});
+    }
+  auto sf = std::define_static_array(fns);
+  return {std::define_static_string(identifier_of(cls)),
+          sf.data(), sf.size()};
+}
+
+int main() {
+  constexpr ClassData c = make_class(^^Widget);
+  std::cout &lt;&lt; c.name &lt;&lt; '\n';
+  for (auto&amp; f : std::span(c.functions, c.function_count)) {
+    std::cout &lt;&lt; "  " &lt;&lt; f.name &lt;&lt; '\n';
+    for (auto&amp; p : std::span(f.params, f.param_count))
+      std::cout &lt;&lt; "    " &lt;&lt; p.type &lt;&lt; '\n';
+  }
+}
+</pre></td>
+<td><pre>
+class ParamData structural {
+  std::string_view type;
+public:
+  constexpr ParamData(std::string_view t) : type(t) {}
+  constexpr std::string_view get_type() const { return type; }
+};
+class FunctionData structural {
+  std::string_view name;
+  std::span&lt;const ParamData&gt; params;
+public:
+  constexpr FunctionData(std::string_view n, std::span&lt;const ParamData&gt; p)
+    : name(n), params(p) {}
+  constexpr std::string_view get_name() const { return name; }
+  constexpr std::span&lt;const ParamData&gt; get_params() const { return params; }
+};
+class ClassData structural {
+  std::string_view name;
+  std::span&lt;const FunctionData&gt; functions;
+public:
+  constexpr ClassData(std::string_view n, std::span&lt;const FunctionData&gt; f)
+    : name(n), functions(f) {}
+  constexpr std::string_view get_name() const { return name; }
+  constexpr std::span&lt;const FunctionData&gt; get_functions() const { return functions; }
+};
+
+consteval ClassData make_class(std::meta::info cls) {
+  std::vector&lt;FunctionData&gt; fns;
+  for (auto f : members_of(cls, ctx))
+    if (is_function(f) &amp;&amp; has_identifier(f)) {
+      std::vector&lt;ParamData&gt; ps;
+      for (auto p : parameters_of(f))
+        ps.push_back({std::define_static_string(
+                        display_string_of(type_of(p)))});
+      fns.push_back({std::define_static_string(identifier_of(f)),
+                     std::define_static_array(ps)});
+    }
+  return {std::define_static_string(identifier_of(cls)),
+          std::define_static_array(fns)};
+}
+
+int main() {
+  constexpr ClassData c = make_class(^^Widget);
+  std::cout &lt;&lt; c.get_name() &lt;&lt; '\n';
+  for (auto&amp; f : c.get_functions()) {
+    std::cout &lt;&lt; "  " &lt;&lt; f.get_name() &lt;&lt; '\n';
+    for (auto&amp; p : f.get_params())
+      std::cout &lt;&lt; "    " &lt;&lt; p.get_type() &lt;&lt; '\n';
+  }
+}
+</pre></td>
+</tr>
+</table>
+
+<p>Output of both:</p>
+
+<blockquote><pre>
+Widget
+  resize
+    int
+    int
+  area
+</pre></blockquote>
+
+<h2>The proposal</h2>
+
+<h3>The <code>structural</code> class-property-specifier</h3>
+
+<p><code>structural</code> becomes a second <i>class-property-specifier</i>,
+  next to <code>final</code>. It is a context-sensitive identifier, not a
+  keyword, and is recognized in exactly the same position and by the same
+  disambiguation rule as <code>final</code>. The two can be combined, in
+  either order.</p>
+
+<p>Its only effect is on the definition of structural type. A class marked
+  <code>structural</code> is exempt from the requirement that its own bases
+  and non-static data members be <em>public</em>. Nothing else changes:</p>
+
+<ul>
+<li>The class must still be a literal type.</li>
+<li>No non-static data member may be <code>mutable</code>.</li>
+<li>The type of every base and non-static data member must still be a
+  structural type, or an array thereof. A private member of a non-structural
+  type still disqualifies the class. A base or member of class type with
+  private data must itself be marked <code>structural</code>. Marking a
+  derived class doesn't exempt its bases.</li>
+<li>The exemption applies to the marked class's own bases and members only.
+  Each class in a hierarchy opts in separately.</li>
+</ul>
+
+<p>Template-argument-equivalence ([temp.type]) is already defined
+  subobject by subobject, without regard to access, so it needs no change.
+  Two values of a structural class type are template-argument-equivalent
+  exactly when their corresponding subobjects are, just as for a struct
+  with public members. Likewise, the Reflection facilities that require
+  structural types work with such classes unchanged.</p>
+
+<p>A union can be marked <code>structural</code> too. A union can have
+  private members, although an anonymous union can't, and a union whose
+  members are all public and of structural type is already a structural type
+  today. Marking a union <code>structural</code> works exactly as it does for
+  a class: the public-access requirement is lifted, and everything else still
+  applies. Template-argument-equivalence for a union is already defined by
+  its active member ([temp.type]), and that doesn't change.</p>
+
+<p>Marking a class <code>structural</code> when it doesn't meet the remaining
+  requirements makes the class definition ill-formed. The author has stated
+  an intent, and a class that silently isn't structural after all would only
+  be found out later, at some distant use, with a less helpful diagnostic.
+  For a class template, each specialization is checked when it is
+  instantiated. So <code>Box&lt;int&gt;</code> is fine, while
+  <code>Box&lt;T&gt;</code> for a non-structural <code>T</code> is diagnosed
+  at the point of instantiation.</p>
+
+<p>This paper deliberately doesn't propose a conditional form, along the
+  lines of <code>structural(<i>constant-expression</i>)</code>, for wrapper
+  templates that want to be structural exactly when their contents are. That
+  is left intentionally as a possible future extension, if it turns out to be
+  needed. Adding it later would be a pure extension: plain
+  <code>structural</code> would simply mean <code>structural(true)</code>, so
+  no code written against this proposal would change meaning.</p>
+
+<h3>What <code>structural</code> means for the class author</h3>
+
+<p>By writing <code>structural</code>, the class author is promising that
+  the values of the class's subobjects are its value, as far as template
+  argument identity is concerned. Two objects whose subobjects are
+  template-argument-equivalent are the same template argument. The template
+  parameter object is copy-initialized from the template argument
+  ([temp.arg.nontype]), so the class's copy constructor maintains its
+  invariants, as it does for any other copy. That is the same promise a
+  struct with public members makes today,
+  just without having to expose the members to everyone. For classes like
+  <code>span</code> and <code>string_view</code>, which are a pointer and a
+  length, that is exactly right.</p>
+
+<p>The promise is not right for every class. It doesn't hold for a class
+  in which equal values can have different representations, such as a
+  fraction that is reduced to lowest terms only lazily, or for one whose
+  storage within its lifetime holds data that isn't part of the value, such
+  as a cached hash. Those classes need more than member-wise identity, and
+  simply shouldn't be marked <code>structural</code>; see "What this
+  proposal doesn't do" below.</p>
+
+<p>Many classes that look like they need more are fine, though. A class
+  that normalizes its value on construction, such as a fraction kept in
+  lowest terms by its constructor, has equal subobjects for equal values,
+  so member-wise identity is exactly value identity. Storage that isn't part
+  of the value is also fine if it consists of inactive union elemental
+  subobjects ([intro.object]), which template-argument-equivalence ignores
+  ([temp.type]): for example, a small-string buffer held in a union, whose
+  elements past the string's length are never brought within their
+  lifetime.</p>
+
+<h3>Why an opt-in, and not automatic</h3>
+
+<p>An alternative would be to treat a class with private data as
+  structural automatically, whenever its members happen to meet the other
+  requirements. The author of this paper firmly thinks that heuristics are
+  just bad for determining intent; just because private data looks
+  structural doesn't mean that it is structural semantically. Such heuristics
+  would be nothing more than guesswork, and incorrect guesses could have
+  unpredictable results. The opt-in context-sensitive keyword is considered a
+  very clear expression of intent, with no such guesswork problems.</p>
+
+<p>Some might think it's not good language design to have this shortcut and
+  the more elaborate solution proposed in P4340, and have users decide which
+  to use, and some might not like yet-another context-sensitive keyword.
+  There's no objective fact that this paper can state either way; the
+  author prefers having the context-sensitive keyword forever over having to
+  worry about C++26 programs having to use de-encapsulated types for
+  reflection, and staying that way forever.</p>
+
+<p>Another alternative would be to use an attribute. That has some
+  attractive properties; older language versions would just not make the
+  type structural, and there are no class-type constant template
+  parameters in languages older than C++20 anyway.
+  Here the author prefers a strong statement of semantic intent, and if that
+  requires macroing away a context-sensitive keyword not recognized by an
+  older language, that seems better than having an attribute with all of its
+  maybe-semantic-maybe-not properties. The preference isn't strong, and
+  doesn't have an objective fact rationale. If the committee says with strong
+  preference that an attribute is how we should do this, the author will
+  accept that and regret it later, but will live with it. The author does see
+  this as a semantic property stronger than what attributes seem to be
+  expressing, though. Furthermore, ignoring the attribute in the current
+  language version would make
+  otherwise-valid uses of values of such types as constant template
+  arguments ill-formed,
+  and that's not what ignoring an attribute should result in.</p>
+
+<h3>Library: <code>std::span</code> and <code>std::basic_string_view</code></h3>
+
+<p>This paper proposes marking <code>std::span</code> and
+  <code>std::basic_string_view</code> <code>structural</code>. Both are
+  already, conceptually, a pointer and a size. With this change they can be
+  used as constant template parameters and, more importantly, as members of
+  the encapsulated classes that Reflection code produces. Template argument
+  identity for them is pointer identity plus size, not content equality,
+  which is the same as what a defaulted customization would give under
+  P4340R0.</p>
+
+<p>Implementations need some latitude here. A library may store the
+  extent of a <code>span</code> in a private helper type, which then also
+  needs to be structural. libstdc++ does this; the implementation marks its helper
+  <code>structural</code> as well. The library wording should say that these
+  types are structural, rather than exactly how the implementation achieves
+  that.</p>
+
+<h3>Library: <code>std::define_static_string</code> returns a <code>basic_string_view</code></h3>
+
+<p>This paper proposes changing the return type of
+  <code>std::define_static_string</code> from
+  <code>const ranges::range_value_t&lt;R&gt;*</code> to
+  <code>basic_string_view&lt;ranges::range_value_t&lt;R&gt;&gt;</code>. The
+  promoted storage is unchanged: it is still the null-terminated array that
+  <code>std::meta::reflect_constant_string</code> produces, so
+  <code>.data()</code> is still a pointer to a null-terminated string with
+  static storage duration. The view's length is that of the null-terminated
+  string, so it stops at the first null character. Embedded null characters
+  don't need any special treatment: the current <code>const CharT*</code>
+  result can't represent them either, because callers can only ever use it
+  as a null-terminated string. This also matches the usual convention for
+  string literals.</p>
+
+<p>With <code>string_view</code> structural, the result can be used directly
+  as a constant template argument:</p>
+
+<blockquote><pre>
+template&lt;std::string_view S&gt; struct X { /* ... */ };
+X&lt;std::define_static_string(name)&gt; x;            // OK
+
+template&lt;const char* P&gt; struct Y { /* ... */ };
+Y&lt;std::define_static_string(name).data()&gt; y;     // the pointer, if needed
+</pre></blockquote>
+
+<p>This is a breaking change against C++26 as specified: code that stores
+  the result in a <code>const CharT*</code>, or passes it to a pointer
+  template parameter, needs <code>.data()</code>. Code that initializes a
+  <code>string_view</code> from the result, as the example above does, is
+  unaffected. In the implementation, four existing call sites needed
+  <code>.data()</code> added: three tests in GCC's reflection test suite and
+  one use inside libstdc++. Because <code>define_static_string</code> is new
+  in C++26, there is little existing code to break, and the window for making
+  the change cheaply is now.</p>
+
+<p>This paper proposes making this change for C++26, together with the rest
+  of the proposal. Failing that, this paper proposes it for C++29, as a
+  defect report against C++26. Note that this is strictly against the
+  author's own policy of "Never Backport Features; that dilutes what a
+  particular standard of the language means and makes it harder to cope with
+  DR variance". The author grudgingly considers this an improvement important
+  enough to violate that policy with a feature-backporting DR. The author
+  considers not doing that feature-backporting worse.</p>
+
+<h2>Comparison with P4340R0</h2>
+
+<p><a href="https://wg21.link/p4340r0">P4340R0</a>, "Extending constant
+  template parameter support by customizing
+  <code>std::meta::reflect_constant</code>", proposes that a class can opt
+  in to being a constant template parameter by declaring a
+  <code>consteval</code> member function <code>reflect_constant</code>. The
+  function returns a <code>std::meta::info</code> that reflects the
+  template parameter object for that value. The function can be
+  user-written or <code>= default</code>.</p>
+
+<p>P4340R0 solves a larger problem than this paper: normalization that
+  isn't done on construction, values whose representation contains non-value
+  data within its lifetime, string literals as
+  template arguments, and a path towards <code>std::vector</code> and
+  <code>std::string</code> once non-transient allocation exists. This paper
+  considers that work valuable. This paper's claim is narrower: the problem that actually
+  blocks Reflection users today (encapsulated data, and
+  <code>string_view</code>/<code>span</code> members) doesn't need any of
+  that machinery. A one-word opt-in solves it, and that gives far more bang
+  for the buck:</p>
+
+<ul>
+<li><b>Less ceremony, per class.</b> The simplest form of P4340R0's
+  opt-in is
+  <pre>    consteval auto reflect_constant() const -&gt; std::meta::info = default;</pre>
+  which must be written inside every class that wants it, names a
+  Reflection type in the class's interface, and is a special member
+  function with its own defaulting and deletion rules. The proposed
+  spelling is one word in the class head:
+  <pre>    class Widget structural { ... };</pre>
+  For the non-defaulted case, P4340R0 requires the class author to write
+  constant-evaluation code using <code>substitute</code>,
+  <code>reflect_constant</code> and a helper variable template. The author
+  must also uphold several new semantic requirements: the result must have
+  static storage duration, have the same linkage as the class, have type
+  <code>T const</code>, and the function must be deterministic and
+  idempotent. None of that is needed for the cases this paper targets.</li>
+<li><b>No new semantic model.</b> <code>structural</code> doesn't introduce
+  a customization point, a new kind of special member function, or new
+  template-argument-equivalence rules. It reuses the existing, well-understood
+  C++20 definition of structural type and template-argument-equivalence, and
+  only lifts the public-only restriction for classes that ask for it. P4340R0
+  changes how template-argument-equivalence is determined for class types.
+  That is a deeper change, and it has to be integrated with mangling, linkage
+  and ODR.</li>
+<li><b>Easy to teach.</b> "Mark your class <code>structural</code> and it
+  behaves like the equivalent struct with public members" is a one-sentence
+  explanation, and users already understand the struct case.</li>
+<li><b>Small, already-implemented specification.</b> The wording below is
+  a few sentences. The implementation in GCC touches the parser (recognizing
+  the specifier, exactly like <code>final</code>), one flag on the class,
+  its propagation through template instantiation and type variants, and the
+  one function that decides whether a type is structural. It amounts to
+  roughly sixty lines of compiler changes, plus marking two library types.</li>
+<li><b>It covers the defaulted case.</b> For a class whose members are all
+  usable, P4340R0's defaulted <code>reflect_constant</code> and
+  <code>structural</code> produce the same thing: member-wise template
+  parameter objects and member-wise equivalence. That is the case nearly
+  every library type in P4340R0's list falls into, as do the
+  Reflection-generated data structures shown above. <code>structural</code>
+  handles it without the class mentioning Reflection at all.</li>
+</ul>
+
+<p>The two proposals compose. If P4340R0, or something like it, is adopted
+  later for the harder cases, <code>structural</code> remains the concise
+  spelling for the common case. It could even be specified as being
+  equivalent to a defaulted customization. Nothing in this proposal closes
+  the door on normalization or custom serialization.</p>
+
+<h3>ABI: adding a P4340R0-style mechanism later</h3>
+
+<p>Adopting a P4340R0-style customization later, on top of this proposal,
+  is not by itself an ABI break. A constant template argument of class type
+  is mangled from the values of its subobjects, whether they are public or
+  not. A <code>structural</code> class, and a class with a defaulted
+  customization under P4340R0, both get member-wise template parameter
+  objects and member-wise template-argument-equivalence. Their
+  specializations therefore keep the same mangled names. P4340R0 adds rules
+  only for types that customize, so classes that stay <code>structural</code>
+  are unaffected.</p>
+
+<p>Changing the template-argument identity of an existing type is an ABI
+  break, by whichever mechanism and on top of whichever proposal. For
+  example, suppose <code>std::string_view</code> later gained a customization
+  that compares contents instead of pointer and length. Specializations for
+  views with equal contents but different pointers, currently distinct, would
+  merge. The mangled names of every specialization with a
+  <code>string_view</code> argument would change, and so would the
+  <code>.data()</code> of the template parameter object. The same break would
+  follow from starting with P4340R0's defaulted customization for
+  <code>string_view</code> and changing it later.</p>
+
+<p>The identity of <code>std::string_view</code> and <code>std::span</code>
+  as template arguments is therefore decided when they first become usable as
+  constant template arguments, by this paper or any other. Marking them
+  <code>structural</code> fixes their identity as pointer plus length.
+  P4340R0 makes the same commitment: it proposes defaulted customizations for
+  <code>std::string_view</code> and <code>std::span</code>, which give them
+  exactly this member-wise, pointer-plus-length identity, and it argues for
+  keeping <code>string_view</code> distinct from <code>std::string</code>,
+  which compares contents. On this point the two papers don't differ. For the
+  strings that Reflection code produces, the two notions of identity
+  coincide: the result of <code>define_static_string</code> refers to a
+  template parameter object, and no two template parameter objects have
+  template-argument-equivalent values ([temp.param]). So equal strings
+  promoted this way share storage and are the same template argument. Pointer
+  identity and content identity disagree only for views into other storage,
+  such as a substring of a larger static array.</p>
+
+<p>Regardless of practical uses, real or imagined, a
+  <code>string_view</code> doesn't own the string, so the contents are not
+  its value. Furthermore, due to the existing reality of
+  <code>extern</code> buffers, the contents may not even be visible in the
+  translation unit that uses the view as a template argument:</p>
+
+<blockquote><pre>
+extern const char key[16];   // defined, and possibly changed, in another TU
+template&lt;std::string_view K&gt; struct Cipher { /* ... */ };
+using C = Cipher&lt;std::string_view(key, sizeof key)&gt;;   // OK
+</pre></blockquote>
+
+<p>This is a valid constant template argument, and the specialization is
+  identified by the buffer's address and the length alone. Under content
+  identity, the identity of <code>C</code> would depend on characters that
+  this translation unit can't see, and that could change by recompiling a
+  different translation unit.</p>
+
+<h3>What this proposal doesn't do</h3>
+
+<p><code>structural</code> isn't intended as a complete solution for every
+  use of constant template parameters of class type. In particular, it
+  doesn't provide:</p>
+
+<ul>
+<li>normalization of values beyond what the class's own constructors do
+  (two different representations of the same logical value remain different
+  template arguments),</li>
+<li>exclusion of non-value storage within its lifetime from template
+  argument identity (inactive union elemental subobjects are already
+  excluded),</li>
+<li>string literals as template arguments,</li>
+<li>support for types that own dynamically allocated storage, such as
+  <code>std::string</code> and <code>std::vector</code>.</li>
+</ul>
+
+<p>Types that need these shouldn't be marked <code>structural</code>, and
+  remain candidates for a P4340R0-style mechanism.</p>
+
+<p>The library part of this proposal is also intentionally limited to the
+  bare minimum needed to fix Reflection: marking <code>std::span</code> and
+  <code>std::basic_string_view</code> <code>structural</code>, and changing
+  the return type of <code>std::define_static_string</code>. This paper
+  doesn't propose marking any other library types, such as
+  <code>std::optional</code>, <code>std::expected</code>,
+  <code>std::tuple</code>, <code>std::reference_wrapper</code> or the
+  <code>&lt;chrono&gt;</code> types. Whether and how to mark them can be
+  decided separately, type by type, once the language feature is in place.
+  Keeping the library scope minimal keeps this a small fix that can be
+  applied to C++26.</p>
+
+<h2>Implementation experience</h2>
+
+<p>The proposal is implemented in
+  <a href="https://github.com/villevoutilainen/gcc/tree/p4324">a GCC branch</a>, available on Compiler
+  Explorer as the "x86-64 gcc (P4324 contracts, and profiles)" compiler,
+  under
+  <code>-std=c++26 -freflection</code>. The example above compiles and runs there. The
+  implementation also marks <code>std::span</code> (and its internal extent
+  storage) and <code>std::basic_string_view</code> <code>structural</code>
+  in libstdc++. The tests cover:</p>
+
+<ul>
+<li>classes and structs with private data, used directly as constant
+  template parameters;</li>
+<li>recursion: a structural class containing a structural class, and
+  rejection when a nested member's type isn't structural;</li>
+<li>inheritance: public and private bases with private data, and rejection
+  when a base isn't itself structural, or when a derived class adds private
+  data without being marked;</li>
+<li>class templates (the property survives instantiation);</li>
+<li><code>define_static_array</code> of encapsulated classes, of
+  <code>span</code>s of <code>span</code>s, and of classes holding
+  <code>string_view</code>s, read back by run-time code;</li>
+<li>unions with private members marked <code>structural</code>, including
+  template-argument-equivalence by active member;</li>
+<li>diagnosis of a duplicated specifier, and that
+  <code>structural</code> remains an ordinary identifier before C++26.</li>
+</ul>
+
+<p>The implementation also changes <code>std::define_static_string</code>
+  to return a <code>std::basic_string_view</code>. Its tests cover the
+  result's length and contents, identity of the underlying storage via
+  <code>.data()</code>, use of the result as a <code>string_view</code>
+  constant template argument, and the null-character truncation rule.</p>
+
+<h2>Wording</h2>
+
+<p>The wording is relative to the current working draft. It is an initial
+  attempt.</p>
+
+<h3>[class.pre]</h3>
+
+<p>Modify the grammar in [class.pre]/1 as follows:</p>
+
+<blockquote class="std"><pre>
+<i>class-property-specifier:</i>
+    final
+    <ins>structural</ins>
+</pre></blockquote>
+
+<p>Modify [class.pre]/5 as follows:</p>
+
+<blockquote class="std">
+<p>Each <i>class-property-specifier</i> shall appear at most once within a
+  single <i>class-property-specifier-seq</i>. Whenever a <i>class-key</i> is
+  followed by a <i>class-head-name</i>, <del>the identifier
+  <code>final</code></del><ins>a sequence of one or more identifiers that could
+  be <i>class-property-specifier</i>s</ins>, and a colon or left
+  brace, <del>the identifier is</del><ins>each identifier in that sequence
+  is</ins> interpreted as a <i>class-property-specifier</i>.</p>
+
+<p>[<i>Example 2:</i></p>
+<pre>
+struct A;
+struct A final {};      // OK, definition of struct A,
+                        // not value-initialization of variable final
+
+struct X {
+ struct C { constexpr operator int() { return 5; } };
+ struct B final : C{};  // OK, definition of nested class B,
+                        // not declaration of a bit-field member final
+};
+<ins>
+class S structural {    // OK, definition of class S
+  int i;
+};
+struct T final structural : X {};  // OK, both identifiers are class-property-specifiers</ins>
+</pre>
+<p>&mdash; <i>end example</i>]</p>
+</blockquote>
+
+<p>Add a new paragraph after [class.pre]/6:</p>
+
+<blockquote class="std">
+<p><ins>If a class is marked with the
+  <i>class-property-specifier</i> <code>structural</code> and that class is
+  not a structural type ([temp.param]), the program is ill-formed.
+  [<i>Note:</i> A class marked <code>structural</code> can be a structural
+  type even if it has non-public base classes or non-public non-static data
+  members ([temp.param]). &mdash; <i>end note</i>]</ins></p>
+</blockquote>
+
+<h3>[temp.param]</h3>
+
+<p>Modify [temp.param]/12 as follows:</p>
+
+<blockquote class="std">
+<p>A <i>structural type</i> is one of the following:</p>
+<ul>
+<li>(12.1) a scalar type, or</li>
+<li>(12.2) an lvalue reference type, or</li>
+<li>(12.3) a literal class type with the following properties:
+  <ul>
+  <li>(12.3.1) all base classes and non-static data members are
+    <del>public and non-mutable</del><ins>non-<code>mutable</code> and, unless the class
+    is marked with the <i>class-property-specifier</i>
+    <code>structural</code> ([class.pre]), public</ins> and</li>
+  <li>(12.3.2) the types of all base classes and non-static data members
+    are structural types or (possibly multidimensional) arrays
+    thereof.</li>
+  </ul>
+</li>
+</ul>
+<p><ins>[<i>Example:</i></ins></p>
+<pre><ins>
+class P structural {
+  int v;
+public:
+  constexpr P(int i) : v(i) {}
+};
+class Q {
+  int v;
+public:
+  constexpr Q(int i) : v(i) {}
+};
+template&lt;P&gt; struct A {};   // OK, P is a structural type
+template&lt;Q&gt; struct B {};   // error: Q is not a structural type
+class R structural {      // error: R is marked structural but is not a structural type,
+  Q q;                     // because Q is not a structural type
+};
+</ins></pre>
+<p><ins>&mdash; <i>end example</i>]</ins></p>
+</blockquote>
+
+<h3>Library</h3>
+
+<p>Modify the class template definition of <code>basic_string_view</code>
+  in [string.view.template.general]:</p>
+
+<blockquote class="std"><pre>
+template&lt;class charT, class traits = char_traits&lt;charT&gt;&gt;
+class basic_string_view <ins>structural</ins> {
+</pre></blockquote>
+
+<p>Modify the class template definition of <code>span</code> in
+  [views.span.overview]:</p>
+
+<blockquote class="std"><pre>
+template&lt;class ElementType, size_t Extent = dynamic_extent&gt;
+class span <ins>structural</ins> {
+</pre></blockquote>
+
+<p>Add to [views.span.overview] and [string.view.template.general],
+  respectively:</p>
+
+<blockquote class="std">
+<p><ins><code>span&lt;ElementType, Extent&gt;</code> is a structural type
+  ([temp.param]).</ins></p>
+<p><ins><code>basic_string_view&lt;charT, traits&gt;</code> is a structural
+  type ([temp.param]).</ins></p>
+</blockquote>
+
+<p class="note">[<i>Drafting note:</i> The exposition-only data members of
+  <code>span</code> and <code>basic_string_view</code> are of pointer and
+  <code>size_t</code> type, which are structural, so the class-head marking
+  alone makes the specification consistent. The added sentences are there to
+  make it clear to implementations that any internal helper types must also
+  be structural. &mdash; <i>end drafting note</i>]</p>
+
+<p>Modify the declaration of <code>define_static_string</code> in the
+  header <code>&lt;meta&gt;</code> synopsis [meta.syn] as follows:</p>
+
+<blockquote class="std"><pre>
+template&lt;ranges::input_range R&gt;
+  consteval <del>const ranges::range_value_t&lt;R&gt;*</del><ins>basic_string_view&lt;ranges::range_value_t&lt;R&gt;&gt;</ins> define_static_string(R&amp;&amp; r);
+</pre></blockquote>
+
+<p>Modify [meta.define.static]/15 and the declaration preceding it as
+  follows:</p>
+
+<blockquote class="std"><pre>
+template&lt;ranges::input_range R&gt;
+  consteval <del>const ranges::range_value_t&lt;R&gt;*</del><ins>basic_string_view&lt;ranges::range_value_t&lt;R&gt;&gt;</ins> define_static_string(R&amp;&amp; r);
+</pre>
+<p><i>Effects</i>: Equivalent to:</p>
+<pre>
+return <ins>basic_string_view&lt;ranges::range_value_t&lt;R&gt;&gt;(</ins>meta::extract&lt;const ranges::range_value_t&lt;R&gt;*&gt;(meta::reflect_constant_string(r))<ins>)</ins>;
+</pre>
+</blockquote>
+
+
+<h3>Feature-test macros</h3>
+
+<p>Modify the entry for <code>__cpp_nontype_template_args</code> in
+  [cpp.predefined] as follows, where 20XXXXL is replaced by the year and month
+  in which this proposal is adopted:</p>
+
+<blockquote class="std"><pre>
+__cpp_nontype_template_args <del>201911L</del><ins>20XXXXL</ins>
+</pre></blockquote>
+
+<p>Modify the following entries in [version.syn], with 20XXXXL as above:</p>
+
+<blockquote class="std"><pre>
+#define __cpp_lib_define_static <del>202506L</del><ins>20XXXXL</ins> // freestanding, also in &lt;meta&gt;
+#define __cpp_lib_span          <del>202311L</del><ins>20XXXXL</ins> // freestanding, also in &lt;span&gt;
+#define __cpp_lib_string_view   <del>202403L</del><ins>20XXXXL</ins> // also in &lt;string&gt;, &lt;string_view&gt;
+</pre></blockquote>
+
+<p class="note">[<i>Drafting note:</i> <code>__cpp_nontype_template_args</code>
+  covers the language change, since a class marked <code>structural</code>
+  can be the type of a constant template parameter.
+  <code>__cpp_lib_define_static</code> covers the new return type of
+  <code>define_static_string</code>, and <code>__cpp_lib_span</code> and
+  <code>__cpp_lib_string_view</code> cover those types being structural.
+  <code>__cpp_lib_is_structural</code> is unchanged: the trait's
+  specification doesn't change, only the set of types it is true for.
+  &mdash; <i>end drafting note</i>]</p>
+
+</body>
+</html>
